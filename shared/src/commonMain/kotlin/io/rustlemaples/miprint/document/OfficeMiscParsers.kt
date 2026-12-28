@@ -91,7 +91,7 @@ object OfficeMiscParsers {
 
     private fun parseSheetRows(xml: String, sharedStrings: List<String>): List<List<String>> {
         val rows = mutableListOf<List<String>>()
-        val cellRegex = Regex("""<c\s+([^>]*?)(?:>([\s\S]*?)</c>|/>)""")
+        val cellRegex = Regex("""<c(?:\s+([^>]*?))?(?:>([\s\S]*?)</c>|/>)""")
         val vRegex = Regex("""<v>([\s\S]*?)</v>""")
         val tInlineRegex = Regex("""<t(?:\s[^>]*)?>([\s\S]*?)</t>""")
 
