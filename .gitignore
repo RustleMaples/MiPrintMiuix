@@ -1,0 +1,27 @@
+# Gradle / Build
+.gradle/
+build/
+*/build/
+out/
+local.properties
+
+# Android / Signing / Secrets (never commit!)
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+*.p12
+google-services.json
+.env
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Extracted reference artifacts
+extracted_apks/
+*.bak

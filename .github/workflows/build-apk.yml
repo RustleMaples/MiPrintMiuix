@@ -1,0 +1,101 @@
+name: Build MiPrintMiuix ARM64 Release APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK components (API 37.2 + Build Tools 37.0.0)
+        run: |
+          SDK_MGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MGR" --licenses > /dev/null || true
+          echo "=== Available android-37 platforms ==="
+          "$SDK_MGR" --list | grep -E "platforms;android-37|build-tools;37" || true
+          PLATFORM_PKG=$("$SDK_MGR" --list | grep -oE "platforms;android-37\.2[^ ]*" | head -n 1)
+          if [ -z "$PLATFORM_PKG" ]; then
+            PLATFORM_PKG=$("$SDK_MGR" --list | grep -oE "platforms;android-37[^ ]*" | head -n 1)
+          fi
+          echo "Selected platform package: ${PLATFORM_PKG:-NONE}"
+          if [ -z "$PLATFORM_PKG" ]; then
+            echo "ERROR: No android-37 platform found in sdkmanager"
+            exit 1
+          fi
+          "$SDK_MGR" "$PLATFORM_PKG" "build-tools;37.0.0"
+
+      - name: Setup Gradle 9.9.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.3"
+
+      - name: Generate ephemeral release signing keystore
+        run: |
+          KEYSTORE="$RUNNER_TEMP/ephemeral-release.jks"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE" \
+            -storepass "miprint_ci_ephemeral" \
+            -alias "miprint" \
+            -keypass "miprint_ci_ephemeral" \
+            -keyalg RSA -keysize 2048 -validity 3650 \
+            -dname "CN=MiPrintMiuix, OU=Community, O=RustleMaples, L=Local, S=NA, C=CN"
+          echo "KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=miprint_ci_ephemeral" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=miprint" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=miprint_ci_ephemeral" >> "$GITHUB_ENV"
+
+      - name: Run protocol unit tests
+        run: gradle :shared:testAndroidHostTest --no-daemon --stacktrace
+
+      - name: Assemble ARM64 Release APK
+        run: gradle :androidApp:assembleRelease --no-daemon --stacktrace
+
+      - name: Package and verify APK
+        id: pkg
+        run: |
+          RAW_APK=$(find androidApp/build/outputs/apk/release -name "*.apk" | head -n 1)
+          test -n "$RAW_APK"
+          cp "$RAW_APK" MiPrintMiuix-arm64.apk
+          SIZE=$(stat -c%s MiPrintMiuix-arm64.apk)
+          SHA=$(sha256sum MiPrintMiuix-arm64.apk | awk '{print $1}')
+          MAGIC=$(head -c 2 MiPrintMiuix-arm64.apk | od -An -tx1 | tr -d ' \n')
+          echo "APK=$RAW_APK"
+          echo "SIZE=$SIZE"
+          echo "SHA256=$SHA"
+          echo "MAGIC=$MAGIC"
+          test "$MAGIC" = "504b"
+          unzip -t MiPrintMiuix-arm64.apk > /dev/null
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiPrintMiuix-arm64
+          path: MiPrintMiuix-arm64.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-${{ github.run_number }}
+          name: MiPrintMiuix v1.0.0 (Build #${{ github.run_number }})
+          body: |
+            ARM64 Release APK built with Miuix `0.9.5-rc06` + Kotlin `2.5.0` + Compose Multiplatform `1.13.0`.
+            - Size: `${{ steps.pkg.outputs.size }}` bytes
+            - SHA-256: `${{ steps.pkg.outputs.sha256 }}`
+          files: MiPrintMiuix-arm64.apk
