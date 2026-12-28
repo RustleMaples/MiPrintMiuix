@@ -4,9 +4,12 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import io.rustlemaples.miprint.protocol.model.DiscoveredPrinter
 import io.rustlemaples.miprint.protocol.model.PrinterModel
 import io.rustlemaples.miprint.protocol.model.TransportType
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -14,19 +17,29 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Real LAN mDNS discovery for _ipp._tcp. and _ipps._tcp. services, matching
  * HpFindDeviceManager and HPPrinterDiscovery verified from com.mi.print v4.1.812.
+ *
+ * Uses a single serialized resolve queue across both service types so NsdManager
+ * does not fail with FAILURE_ALREADY_ACTIVE, and prefers IPv4 over link-local IPv6.
  */
 class AndroidNsdDiscovery(
     context: Context,
 ) {
+    private data class ResolveTask(
+        val serviceInfo: NsdServiceInfo,
+        val defaultUseTls: Boolean,
+        val retried: Boolean = false,
+    )
+
     private val appContext = context.applicationContext
     private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     private var multicastLock: WifiManager.MulticastLock? = null
 
     private val activeListeners = mutableListOf<NsdManager.DiscoveryListener>()
-    private val pendingResolves = ConcurrentLinkedQueue<NsdServiceInfo>()
+    private val pendingResolves = ConcurrentLinkedQueue<ResolveTask>()
     private val resolving = AtomicBoolean(false)
     private val discoveredMap = ConcurrentHashMap<String, DiscoveredPrinter>()
+    private val serviceKeyToId = ConcurrentHashMap<String, String>()
 
     @Volatile
     private var isScanning = false
@@ -41,6 +54,7 @@ class AndroidNsdDiscovery(
             return
         }
         discoveredMap.clear()
+        serviceKeyToId.clear()
         isScanning = true
 
         runCatching {
@@ -58,13 +72,14 @@ class AndroidNsdDiscovery(
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                     if (!isScanning) return
-                    pendingResolves.offer(serviceInfo)
-                    drainResolveQueue(useTls, onPrintersUpdated)
+                    pendingResolves.offer(ResolveTask(serviceInfo, useTls))
+                    drainResolveQueue(onPrintersUpdated)
                 }
 
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                     val key = "${serviceInfo.serviceName}_$serviceType"
-                    if (discoveredMap.remove(key) != null) {
+                    val mappedId = serviceKeyToId.remove(key)
+                    if (mappedId != null && discoveredMap.remove(mappedId) != null) {
                         onPrintersUpdated(sortedPrinters())
                     }
                 }
@@ -92,12 +107,11 @@ class AndroidNsdDiscovery(
 
     @Suppress("DEPRECATION")
     private fun drainResolveQueue(
-        defaultUseTls: Boolean,
         onPrintersUpdated: (List<DiscoveredPrinter>) -> Unit,
     ) {
         if (!isScanning || !resolving.compareAndSet(false, true)) return
-        val next = pendingResolves.poll()
-        if (next == null) {
+        val task = pendingResolves.poll()
+        if (task == null) {
             resolving.set(false)
             return
         }
@@ -105,18 +119,22 @@ class AndroidNsdDiscovery(
             resolving.set(false)
             return
         }
-        val useTls = defaultUseTls || next.serviceType.contains("ipps", ignoreCase = true)
+        val next = task.serviceInfo
+        val useTls = task.defaultUseTls || next.serviceType.contains("ipps", ignoreCase = true)
         runCatching {
             manager.resolveService(
                 next,
                 object : NsdManager.ResolveListener {
                     override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                        if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE && !task.retried && isScanning) {
+                            pendingResolves.offer(task.copy(retried = true))
+                        }
                         resolving.set(false)
-                        drainResolveQueue(defaultUseTls, onPrintersUpdated)
+                        drainResolveQueue(onPrintersUpdated)
                     }
 
                     override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                        val hostAddress = serviceInfo.host?.hostAddress
+                        val hostAddress = pickBestHostAddress(serviceInfo)
                         if (!hostAddress.isNullOrBlank()) {
                             val txt = extractTxt(serviceInfo)
                             val product = txt["product"].orEmpty()
@@ -129,11 +147,12 @@ class AndroidNsdDiscovery(
                                 product = product,
                                 modelHint = ty,
                             )
+                            val port = serviceInfo.port.takeIf { it > 0 } ?: if (useTls) 443 else 631
                             val printer = DiscoveredPrinter(
-                                id = uuid.ifBlank { "$hostAddress:${serviceInfo.port}/$rp" },
+                                id = uuid.ifBlank { "$hostAddress:$port/$rp" },
                                 name = serviceInfo.serviceName.ifBlank { model.displayName },
                                 host = hostAddress,
-                                port = serviceInfo.port.takeIf { it > 0 } ?: 631,
+                                port = port,
                                 resourcePath = "/$rp",
                                 useTls = useTls,
                                 model = model,
@@ -144,17 +163,38 @@ class AndroidNsdDiscovery(
                                 supportsDuplexHint = txt["duplex"]?.equals("T", ignoreCase = true),
                                 uuid = uuid,
                             )
-                            discoveredMap[printer.id] = printer
-                            onPrintersUpdated(sortedPrinters())
+                            val serviceKey = "${serviceInfo.serviceName}_${serviceInfo.serviceType}"
+                            serviceKeyToId[serviceKey] = printer.id
+                            // Prefer plain IPP over IPPS if same printer UUID is discovered twice
+                            val existing = discoveredMap[printer.id]
+                            if (existing == null || (existing.useTls && !printer.useTls)) {
+                                discoveredMap[printer.id] = printer
+                                onPrintersUpdated(sortedPrinters())
+                            }
                         }
                         resolving.set(false)
-                        drainResolveQueue(defaultUseTls, onPrintersUpdated)
+                        drainResolveQueue(onPrintersUpdated)
                     }
                 },
             )
         }.onFailure {
             resolving.set(false)
+            drainResolveQueue(onPrintersUpdated)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pickBestHostAddress(serviceInfo: NsdServiceInfo): String? {
+        val candidates: List<InetAddress> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            serviceInfo.hostAddresses.ifEmpty { listOfNotNull(serviceInfo.host) }
+        } else {
+            listOfNotNull(serviceInfo.host)
+        }
+        val preferred = candidates.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+            ?: candidates.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+            ?: candidates.firstOrNull()
+            ?: return null
+        return preferred.hostAddress?.trim()?.takeIf { it.isNotBlank() }
     }
 
     fun stop() {

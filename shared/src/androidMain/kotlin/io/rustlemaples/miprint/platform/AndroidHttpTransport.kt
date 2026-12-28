@@ -5,13 +5,18 @@ import io.rustlemaples.miprint.protocol.transport.HttpTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
@@ -43,8 +48,14 @@ class AndroidHttpTransport : HttpTransport {
         readTimeoutMs: Int,
         onUploadProgress: ((Float) -> Unit)?,
     ): Result<HttpResponseData> = withContext(Dispatchers.IO) {
-        runCatching {
-            val targetUrl = URL(url)
+        val targetUrl = runCatching { URL(url) }.getOrElse {
+            return@withContext Result.failure(IllegalArgumentException("地址格式无效: $url", it))
+        }
+        val endpointLabel = buildString {
+            append(targetUrl.host)
+            if (targetUrl.port > 0) append(":${targetUrl.port}")
+        }
+        try {
             val conn = (targetUrl.openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = connectTimeoutMs
@@ -55,10 +66,12 @@ class AndroidHttpTransport : HttpTransport {
                     sslSocketFactory = lanSslSocketFactory
                     setHostnameVerifier { hostname, _ -> isLanHost(hostname) }
                 }
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("User-Agent", "MiPrintMiuix/2.1")
+                setRequestProperty("Connection", "close")
                 if (contentType != null) {
                     setRequestProperty("Content-Type", contentType)
                 }
-                setRequestProperty("Connection", "close")
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
                 if (body != null) {
                     doOutput = true
@@ -101,24 +114,41 @@ class AndroidHttpTransport : HttpTransport {
                     }
                 }
 
-                HttpResponseData(
-                    code = code,
-                    headers = respHeaders,
-                    body = respBytes,
-                    contentType = conn.contentType.orEmpty(),
+                Result.success(
+                    HttpResponseData(
+                        code = code,
+                        headers = respHeaders,
+                        body = respBytes,
+                        contentType = conn.contentType.orEmpty(),
+                    ),
                 )
             } finally {
                 conn.disconnect()
             }
+        } catch (e: SocketTimeoutException) {
+            Result.failure(SocketTimeoutException("连接超时 ($endpointLabel)"))
+        } catch (e: ConnectException) {
+            Result.failure(ConnectException("端口拒绝连接 ($endpointLabel)"))
+        } catch (e: NoRouteToHostException) {
+            Result.failure(NoRouteToHostException("无法路由到设备 ($endpointLabel)"))
+        } catch (e: UnknownHostException) {
+            Result.failure(UnknownHostException("无法解析主机 ($endpointLabel)"))
+        } catch (e: SSLException) {
+            Result.failure(SSLException("TLS 握手失败 ($endpointLabel): ${e.message.orEmpty()}", e))
+        } catch (e: Throwable) {
+            Result.failure(e)
         }
     }
 
     private fun isLanHost(host: String?): Boolean {
         if (host.isNullOrBlank()) return false
-        val lower = host.lowercase()
+        val cleaned = host.trim().removePrefix("[").removeSuffix("]")
+            .substringBefore("%25")
+            .substringBefore('%')
+        val lower = cleaned.lowercase()
         if (lower.endsWith(".local") || lower.endsWith(".local.")) return true
         return runCatching {
-            val addr = InetAddress.getByName(host)
+            val addr = InetAddress.getByName(cleaned)
             addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress
         }.getOrDefault(false)
     }

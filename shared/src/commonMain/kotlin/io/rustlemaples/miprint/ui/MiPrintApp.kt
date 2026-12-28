@@ -212,6 +212,7 @@ private fun MainLiquidShell(
                                 onConnectManualIp = viewModel::connectManualIp,
                                 onConnectWifiDirect = viewModel::connectWifiDirect,
                                 onDisconnect = viewModel::disconnect,
+                                onRetryConnect = viewModel::retryConnect,
                                 onCancelJob = viewModel::cancelActivePrintJob,
                                 onOpenPrintTab = { animateToTab(MainTab.PRINT.ordinal) },
                             )

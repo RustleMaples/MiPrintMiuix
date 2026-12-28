@@ -203,6 +203,21 @@ enum class PrinterRunState(val label: String) {
     ERROR("异常"),
 }
 
+/**
+ * Formats an IPv4 address, hostname, or IPv6 literal safely for HTTP/IPP URLs.
+ * Bare IPv6 addresses (including link-local fe80::...%wlan0 from NsdManager) are bracketed.
+ */
+fun formatUrlHost(rawHost: String): String {
+    val trimmed = rawHost.trim().removePrefix("[").removeSuffix("]")
+    if (trimmed.isEmpty()) return trimmed
+    return if (':' in trimmed) {
+        val escaped = trimmed.replace("%", "%25")
+        "[$escaped]"
+    } else {
+        trimmed
+    }
+}
+
 data class DiscoveredPrinter(
     val id: String,
     val name: String,
@@ -218,19 +233,32 @@ data class DiscoveredPrinter(
     val supportsDuplexHint: Boolean? = null,
     val uuid: String = "",
 ) {
+    val urlHost: String
+        get() = formatUrlHost(host)
+
     val ippUri: String
         get() {
             val scheme = if (useTls) "ipps" else "ipp"
             val path = if (resourcePath.startsWith('/')) resourcePath else "/$resourcePath"
-            return "$scheme://$host:$port$path"
+            return "$scheme://$urlHost:$port$path"
         }
 
     val ippHttpUrl: String
         get() {
             val scheme = if (useTls) "https" else "http"
             val path = if (resourcePath.startsWith('/')) resourcePath else "/$resourcePath"
-            return "$scheme://$host:$port$path"
+            return "$scheme://$urlHost:$port$path"
         }
+
+    fun ledmHttpUrl(path: String): String {
+        val normalized = if (path.startsWith('/')) path else "/$path"
+        return "http://$urlHost$normalized"
+    }
+
+    fun ledmHttpsUrl(path: String): String {
+        val normalized = if (path.startsWith('/')) path else "/$path"
+        return "https://$urlHost$normalized"
+    }
 }
 
 data class ConsumableItem(

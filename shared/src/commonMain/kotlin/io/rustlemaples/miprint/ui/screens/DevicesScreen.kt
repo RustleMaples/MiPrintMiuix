@@ -6,12 +6,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
@@ -22,7 +24,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.rustlemaples.miprint.protocol.model.DiscoveredPrinter
 import io.rustlemaples.miprint.protocol.model.PrintJobPhase
@@ -81,6 +86,7 @@ fun DevicesScreen(
     onConnectManualIp: (host: String, port: String, model: PrinterModel) -> Unit,
     onConnectWifiDirect: () -> Unit,
     onDisconnect: () -> Unit,
+    onRetryConnect: () -> Unit,
     onCancelJob: () -> Unit,
     onOpenPrintTab: () -> Unit,
 ) {
@@ -150,7 +156,7 @@ fun DevicesScreen(
                             contentPadding = PaddingValues(top = 12.dp, bottom = bottomChrome + 16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            item { HeroStatusCard(state, onDisconnect, onCancelJob, onOpenPrintTab) }
+                            item { HeroStatusCard(state, onDisconnect, onRetryConnect, onCancelJob, onOpenPrintTab) }
                             item { QuickConnectBentoRow(onConnectWifiDirect, { showManualDialog = true }) }
                         }
                         LazyColumn(
@@ -193,7 +199,7 @@ fun DevicesScreen(
                     ) {
                         item {
                             Box(Modifier.padding(horizontal = 12.dp)) {
-                                HeroStatusCard(state, onDisconnect, onCancelJob, onOpenPrintTab)
+                                HeroStatusCard(state, onDisconnect, onRetryConnect, onCancelJob, onOpenPrintTab)
                             }
                         }
                         item {
@@ -236,90 +242,148 @@ fun DevicesScreen(
     )
 }
 
+/**
+ * Hero StatusCard modeled after KernelSU's HomeMiuix "工作中" card:
+ * - Static soft green container (dark #1A3825 / light #DFFAE4) when connected & online
+ * - Calm neutral container when offline, timed out, or disconnected
+ * - Oversized bottom-right watermark icon with gentle offset
+ * - Top-left status heading + concise subtitle + compact protocol tag
+ * - Bottom-left transport/protocol mode label
+ */
 @Composable
 private fun HeroStatusCard(
     state: MiPrintUiState,
     onDisconnect: () -> Unit,
+    onRetryConnect: () -> Unit,
     onCancelJob: () -> Unit,
     onOpenPrintTab: () -> Unit,
 ) {
     val printer = state.connectedPrinter
-    val cardColor = if (printer != null) {
-        MiuixTheme.colorScheme.primaryContainer
-    } else {
-        MiuixTheme.colorScheme.surfaceContainer
+    val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+    val isOnline = printer != null && !state.isConnecting && state.status.runState != PrinterRunState.OFFLINE
+    val isOfflineConnected = printer != null && !state.isConnecting && state.status.runState == PrinterRunState.OFFLINE
+
+    val cardColor = when {
+        isOnline && isDark -> Color(0xFF1A3825)
+        isOnline -> Color(0xFFDFFAE4)
+        else -> MiuixTheme.colorScheme.surfaceContainer
     }
-    val fgColor = if (printer != null) {
-        MiuixTheme.colorScheme.onPrimaryContainer
+    val fgColor = if (isOnline) {
+        if (isDark) Color(0xFFE6F6EA) else Color(0xFF14351E)
     } else {
         MiuixTheme.colorScheme.onSurface
     }
-    val subColor = if (printer != null) {
-        MiuixTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+    val subColor = if (isOnline) {
+        fgColor.copy(alpha = 0.78f)
+    } else {
+        MiuixTheme.colorScheme.onSurfaceVariantSummary
+    }
+    val watermarkTint = if (isOnline) {
+        Color(0xFF36D167).copy(alpha = if (isDark) 0.72f else 0.85f)
+    } else {
+        MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.14f)
+    }
+    val tagBg = if (isOnline) {
+        if (isDark) Color(0xFF315D3E) else Color(0xFFB8E8C5)
+    } else {
+        MiuixTheme.colorScheme.secondaryContainer
+    }
+    val tagFg = if (isOnline) {
+        if (isDark) Color(0xFFB8E8C5) else Color(0xFF164A29)
     } else {
         MiuixTheme.colorScheme.onSurfaceVariantSummary
     }
 
+    val statusTitle = when {
+        printer == null -> "未连接设备"
+        state.isConnecting -> "正在连接"
+        isOnline -> when (state.status.runState) {
+            PrinterRunState.IDLE -> "工作中"
+            else -> state.status.runState.label
+        }
+        else -> "离线"
+    }
+    val statusSubtitle = when {
+        printer == null -> state.lastConnectedSummary?.let { "上次连接：$it" }
+            ?: "下拉扫描局域网或通过直连添加"
+        state.isConnecting -> "${printer.name} · 正在探测 ${printer.host}"
+        isOnline -> "${printer.name} · ${printer.host}"
+        else -> state.status.stateMessage.takeIf { it.isNotBlank() && it != "离线" }
+            ?: "${printer.name} · 暂未响应 (${printer.host})"
+    }
+    val modeLabel = printer?.let { "${it.transport.label} · ${it.model.protocolFamily.label}" }
+        ?: "IPP / LEDM · MIoT"
+
     Card(
         modifier = Modifier.fillMaxWidth(),
+        insideMargin = PaddingValues(0.dp),
         colors = CardDefaults.defaultColors(color = cardColor, contentColor = fgColor),
         pressFeedbackType = PressFeedbackType.Tilt,
         showIndication = printer != null,
-        onClick = if (printer != null) onOpenPrintTab else null,
+        onClick = when {
+            isOnline -> onOpenPrintTab
+            isOfflineConnected -> onRetryConnect
+            else -> null
+        },
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            // Subtle bottom-right watermark icon inspired by KernelSU's HomeMiuix Hero Card
-            Symbol(
-                symbol = MiuixIcons.Symbol.Printer,
-                contentDescription = null,
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 132.dp),
+        ) {
+            // KernelSU-style oversized bottom-right watermark icon
+            Box(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .offset(x = 22.dp, y = 26.dp)
-                    .size(112.dp),
-                weight = SymbolWeights.Light,
-                tint = fgColor.copy(alpha = 0.08f),
-            )
+                    .matchParentSize()
+                    .offset(x = 27.dp, y = 31.dp),
+                contentAlignment = Alignment.BottomEnd,
+            ) {
+                Symbol(
+                    symbol = MiuixIcons.Symbol.Printer,
+                    contentDescription = null,
+                    modifier = Modifier.size(110.dp),
+                    weight = SymbolWeights.Medium,
+                    tint = watermarkTint,
+                )
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
+                // Top-left status heading & compact tag (matches KernelSU StatusCard header)
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = if (printer != null) {
-                                if (state.isConnecting) "正在连接" else state.status.runState.label
-                            } else {
-                                "未连接设备"
-                            },
+                            text = statusTitle,
                             style = MiuixTheme.textStyles.title2,
+                            fontWeight = FontWeight.SemiBold,
                             color = fgColor,
                             maxLines = 1,
                         )
-                        Text(
-                            text = printer?.let { "${it.name} · ${it.host}" }
-                                ?: state.lastConnectedSummary?.let { "上次连接：$it" }
-                                ?: "支持小米喷墨/激光及通用 IPP 打印机",
-                            style = MiuixTheme.textStyles.footnote1,
-                            color = subColor,
-                            maxLines = 2,
-                        )
+                        if (printer != null) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier.padding(top = 1.dp),
+                            ) {
+                                StatusPill(
+                                    text = if (isOnline) "已连接" else if (state.isConnecting) "连接中" else "未响应",
+                                    emphasized = false,
+                                )
+                            }
+                        }
                     }
-                    StatusPill(
-                        text = printer?.model?.protocolFamily?.label ?: "离线",
-                        emphasized = printer != null && state.status.runState != PrinterRunState.OFFLINE,
+                    Text(
+                        text = statusSubtitle,
+                        style = MiuixTheme.textStyles.body2,
+                        color = subColor,
+                        maxLines = 2,
                     )
                 }
 
-                if (printer != null && state.consumables.isNotEmpty()) {
+                if (isOnline && state.consumables.isNotEmpty()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -348,8 +412,8 @@ private fun HeroStatusCard(
                                 SmoothProgressBar(
                                     progress = (item.levelPercent ?: 0) / 100f,
                                     height = 5.dp,
-                                    foregroundColor = fgColor,
-                                    backgroundColor = fgColor.copy(alpha = 0.16f),
+                                    foregroundColor = if (isOnline) Color(0xFF36D167) else fgColor,
+                                    backgroundColor = fgColor.copy(alpha = 0.14f),
                                 )
                             }
                         }
@@ -378,28 +442,46 @@ private fun HeroStatusCard(
                         SmoothProgressBar(
                             progress = activeJob.progress,
                             height = 6.dp,
-                            foregroundColor = fgColor,
-                            backgroundColor = fgColor.copy(alpha = 0.16f),
+                            foregroundColor = if (isOnline) Color(0xFF36D167) else fgColor,
+                            backgroundColor = fgColor.copy(alpha = 0.14f),
                         )
                     }
                 }
 
-                if (printer != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        TextButton(
-                            text = "打开打印页",
-                            onClick = onOpenPrintTab,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.textButtonColorsPrimary(),
-                        )
-                        TextButton(
-                            text = "断开",
-                            onClick = onDisconnect,
-                            modifier = Modifier.weight(1f),
-                        )
+                // Bottom row: KernelSU-style mode label on bottom-left + calm compact actions
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = modeLabel,
+                        style = MiuixTheme.textStyles.body2,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isOnline) tagFg else subColor,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (printer != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (isOfflineConnected) {
+                                TextButton(
+                                    text = "重连",
+                                    onClick = onRetryConnect,
+                                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                                )
+                            } else if (isOnline) {
+                                TextButton(
+                                    text = "打印",
+                                    onClick = onOpenPrintTab,
+                                    colors = ButtonDefaults.textButtonColors(color = tagBg, textColor = tagFg),
+                                )
+                            }
+                            TextButton(
+                                text = "断开",
+                                onClick = onDisconnect,
+                            )
+                        }
                     }
                 }
             }

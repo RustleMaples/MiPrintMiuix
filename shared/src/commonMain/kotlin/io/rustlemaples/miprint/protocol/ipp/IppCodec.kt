@@ -179,7 +179,7 @@ object IppCodec {
         writeInt(requestId)
         writeByte(TAG_OPERATION_ATTRIBUTES)
         writeStringAttr(TAG_CHARSET, "attributes-charset", "utf-8")
-        writeStringAttr(TAG_NATURAL_LANGUAGE, "attributes-natural-language", "zh-cn")
+        writeStringAttr(TAG_NATURAL_LANGUAGE, "attributes-natural-language", "en-us")
         writeStringAttr(TAG_URI, "printer-uri", printerUri)
     }
 

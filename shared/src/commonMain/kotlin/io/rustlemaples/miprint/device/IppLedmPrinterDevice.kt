@@ -14,11 +14,16 @@ import io.rustlemaples.miprint.protocol.model.PrintJobSettings
 import io.rustlemaples.miprint.protocol.model.PrinterRunState
 import io.rustlemaples.miprint.protocol.model.PrinterStatusSnapshot
 import io.rustlemaples.miprint.protocol.model.WifiDirectConfig
+import io.rustlemaples.miprint.protocol.transport.HttpResponseData
 import io.rustlemaples.miprint.protocol.transport.HttpTransport
 
 /**
  * Primary device driver for IPP/2.0 + HP LEDM printers (hannto.printer.ginger,
  * hannto.printer.lambic, and generic IPP printers).
+ *
+ * Uses short timeouts for probe/status calls, caches LEDM availability per session
+ * so non-LEDM or port-80-closed printers never stall every poll cycle, and logs
+ * concrete failure reasons (timeout / connection refused / HTTP status) to ProtocolLogger.
  */
 class IppLedmPrinterDevice(
     override val info: DiscoveredPrinter,
@@ -27,20 +32,45 @@ class IppLedmPrinterDevice(
 ) : PrinterDevice {
     private var nextRequestId = 1
 
+    /**
+     * Session cache: null = unknown, true = reachable, false = timed out / refused / 404.
+     * Reset on explicit probeDevice() so users can retry after waking the printer.
+     */
+    @Volatile
+    private var ledmAvailable: Boolean? = null
+
+    private var cachedIppAttrs: IppCodec.IppResponse? = null
+
     private fun nextId(): Int = nextRequestId++
 
-    private fun ledmHttpUrl(path: String): String = "http://${info.host}$path"
-    private fun ledmHttpsUrl(path: String): String = "https://${info.host}$path"
+    private fun ledmHttpUrl(path: String): String = info.ledmHttpUrl(path)
+    private fun ledmHttpsUrl(path: String): String = info.ledmHttpsUrl(path)
 
     override suspend fun probeDevice(): Result<DeviceDetails> {
-        val ippAttrs = queryIppPrinterAttributes().getOrNull()
-        val ledmConfig = http.request("GET", ledmHttpUrl(LedmCodec.PATH_PRODUCT_CONFIG))
-            .getOrNull()
+        ledmAvailable = null
+        cachedIppAttrs = null
+
+        val ippResult = queryIppPrinterAttributes(
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = PROBE_READ_TIMEOUT_MS,
+        )
+        val ippAttrs = ippResult.getOrNull()
+        cachedIppAttrs = ippAttrs
+
+        val ledmConfig = getLedm(LedmCodec.PATH_PRODUCT_CONFIG)
             ?.takeIf { it.isSuccessful }
             ?.let { LedmCodec.parseProductConfigDyn(it.bodyAsUtf8()) }
 
         if (ippAttrs == null && ledmConfig == null) {
-            return Result.failure(IllegalStateException("设备暂未响应 IPP 或 LEDM 探测"))
+            val reason = ippResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                ?: "设备暂未响应 IPP 或 LEDM 探测"
+            logger.log(
+                channel = "PROBE",
+                direction = LogDirection.WARN,
+                summary = "探测失败: $reason",
+                detail = "ipp=${info.ippHttpUrl}, ledm=${ledmHttpUrl(LedmCodec.PATH_PRODUCT_CONFIG)}",
+            )
+            return Result.failure(IllegalStateException(reason))
         }
 
         val supportedQualities = ippAttrs?.let { IppCodec.parseSupportedQualities(it) }
@@ -60,28 +90,36 @@ class IppLedmPrinterDevice(
             supportedFormats = ippAttrs?.allStrings("document-format-supported").orEmpty(),
             supportedQualities = supportedQualities,
             adminUrl = ippAttrs?.firstString("printer-more-info").orEmpty()
-                .ifBlank { "http://${info.host}/" },
+                .ifBlank { "http://${info.urlHost}/" },
         )
         logger.log(
             channel = "PROBE",
             direction = LogDirection.INFO,
             summary = "已读取设备信息",
-            detail = "model=${details.modelName}, fw=${details.firmwareVersion}, quiet=${details.quietMode}, formats=${details.supportedFormats}",
+            detail = "model=${details.modelName}, fw=${details.firmwareVersion}, quiet=${details.quietMode}, ledm=$ledmAvailable, formats=${details.supportedFormats}",
         )
         return Result.success(details)
     }
 
     override suspend fun fetchStatus(): Result<PrinterStatusSnapshot> {
         val now = currentTimeMillis()
-        val ledmResp = http.request("GET", ledmHttpUrl(LedmCodec.PATH_PRODUCT_STATUS))
-            .getOrNull()
-            ?.takeIf { it.isSuccessful }
-        val ledmStatus = ledmResp?.let { LedmCodec.parseProductStatusDyn(it.bodyAsUtf8(), now) }
+        val ledmStatus = if (ledmAvailable != false) {
+            getLedm(LedmCodec.PATH_PRODUCT_STATUS)
+                ?.takeIf { it.isSuccessful }
+                ?.let { LedmCodec.parseProductStatusDyn(it.bodyAsUtf8(), now) }
+        } else {
+            null
+        }
 
-        val ippResp = queryIppPrinterAttributes().getOrNull()
+        val ippResp = queryIppPrinterAttributes(
+            connectTimeoutMs = STATUS_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = STATUS_READ_TIMEOUT_MS,
+        ).getOrNull()
+        if (ippResp != null) {
+            cachedIppAttrs = ippResp
+        }
         val ippState = ippResp?.firstInt("printer-state")
         val ippReasons = ippResp?.allStrings("printer-state-reasons").orEmpty()
-        val quietMode = fetchQuietMode().getOrNull()
 
         if (ledmStatus == null && ippResp == null) {
             return Result.success(
@@ -102,7 +140,6 @@ class IppLedmPrinterDevice(
             ledmStatus.copy(
                 runState = mergedState,
                 stateMessage = if (ledmStatus.alerts.isNotEmpty()) ledmStatus.stateMessage else mergedState.label,
-                quietMode = quietMode,
                 timestampMs = now,
             )
         } else {
@@ -111,7 +148,6 @@ class IppLedmPrinterDevice(
                 runState = state,
                 stateMessage = state.label,
                 rawStateToken = "ipp:$ippState ${ippReasons.joinToString(",")}",
-                quietMode = quietMode,
                 timestampMs = now,
             )
         }
@@ -119,23 +155,29 @@ class IppLedmPrinterDevice(
     }
 
     override suspend fun fetchConsumables(): Result<List<ConsumableItem>> {
-        // Primary: verified LEDM ConsumableConfigDyn.xml
-        val ledmResp = http.request("GET", ledmHttpUrl(LedmCodec.PATH_CONSUMABLE_CONFIG)).getOrNull()
-        if (ledmResp != null && ledmResp.isSuccessful) {
-            val parsed = LedmCodec.parseConsumableConfigDyn(ledmResp.bodyAsUtf8())
-            if (parsed.isNotEmpty()) {
-                logger.log(
-                    channel = "LEDM",
-                    direction = LogDirection.IN,
-                    summary = "读取耗材 ${parsed.size} 项",
-                    detail = parsed.joinToString("; ") { "${it.label}=${it.levelPercent ?: -1}% (${it.stateLabel})" },
-                )
-                return Result.success(parsed)
+        // Primary: verified LEDM ConsumableConfigDyn.xml (skipped if LEDM already failed)
+        if (ledmAvailable != false) {
+            val ledmResp = getLedm(LedmCodec.PATH_CONSUMABLE_CONFIG)
+            if (ledmResp != null && ledmResp.isSuccessful) {
+                val parsed = LedmCodec.parseConsumableConfigDyn(ledmResp.bodyAsUtf8())
+                if (parsed.isNotEmpty()) {
+                    logger.log(
+                        channel = "LEDM",
+                        direction = LogDirection.IN,
+                        summary = "读取耗材 ${parsed.size} 项",
+                        detail = parsed.joinToString("; ") { "${it.label}=${it.levelPercent ?: -1}% (${it.stateLabel})" },
+                    )
+                    return Result.success(parsed)
+                }
             }
         }
 
-        // Fallback: RFC 8011 IPP marker-* attributes
-        val ippAttrs = queryIppPrinterAttributes().getOrNull()
+        // Fallback: RFC 8011 IPP marker-* attributes (reuse recent probe response if available)
+        val ippAttrs = cachedIppAttrs
+            ?: queryIppPrinterAttributes(
+                connectTimeoutMs = STATUS_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = STATUS_READ_TIMEOUT_MS,
+            ).getOrNull()
             ?: return Result.failure(IllegalStateException("无法获取耗材信息"))
         val names = ippAttrs.allStrings("marker-names")
         val levels = ippAttrs.allInts("marker-levels")
@@ -176,11 +218,20 @@ class IppLedmPrinterDevice(
     }
 
     override suspend fun fetchQuietMode(): Result<Boolean?> {
-        val resp = http.request("GET", ledmHttpUrl(LedmCodec.PATH_PRODUCT_CONFIG))
-            .getOrElse { return Result.failure(it) }
-        if (!resp.isSuccessful) {
+        if (ledmAvailable == false) {
             return Result.success(null)
         }
+        val resp = http.request(
+            method = "GET",
+            url = ledmHttpUrl(LedmCodec.PATH_PRODUCT_CONFIG),
+            connectTimeoutMs = LEDM_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = LEDM_READ_TIMEOUT_MS,
+        ).getOrElse { return Result.failure(it) }
+        if (!resp.isSuccessful) {
+            if (resp.code == 404 || resp.code == 405) ledmAvailable = false
+            return Result.success(null)
+        }
+        ledmAvailable = true
         val cfg = LedmCodec.parseProductConfigDyn(resp.bodyAsUtf8())
         return Result.success(cfg.quietPrintMode)
     }
@@ -198,6 +249,8 @@ class IppLedmPrinterDevice(
             url = ledmHttpUrl(LedmCodec.PATH_PRODUCT_CONFIG),
             contentType = "text/xml; charset=utf-8",
             body = payload.encodeToByteArray(),
+            connectTimeoutMs = LEDM_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = LEDM_READ_TIMEOUT_MS * 2,
         ).getOrElse { error ->
             logger.log("LEDM", LogDirection.WARN, "安静模式设置失败", error.message.orEmpty())
             return Result.failure(error)
@@ -207,6 +260,7 @@ class IppLedmPrinterDevice(
             logger.log("LEDM", LogDirection.WARN, "安静模式 HTTP ${resp.code}", resp.bodyAsUtf8().take(400))
             return Result.failure(err)
         }
+        ledmAvailable = true
         // Read back actual device state to stay truthful.
         val confirmed = fetchQuietMode().getOrNull() ?: enabled
         logger.log("LEDM", LogDirection.IN, "安静模式已同步: $confirmed", "HTTP ${resp.code}")
@@ -229,7 +283,8 @@ class IppLedmPrinterDevice(
             summary = "Validate-Job quality=${settings.quality.ippValue} (${settings.quality.label})",
             detail = "media=${settings.paperSize.ippMedia}, color=${settings.colorMode.ippValue}, copies=${settings.copies}, mime=$mimeType",
         )
-        val resp = postIpp(body).getOrElse { return Result.failure(it) }
+        val resp = postIpp(body, connectTimeoutMs = STATUS_CONNECT_TIMEOUT_MS, readTimeoutMs = STATUS_READ_TIMEOUT_MS)
+            .getOrElse { return Result.failure(it) }
         return if (resp.isSuccess) {
             logger.log("IPP", LogDirection.IN, "Validate-Job ${resp.statusLabel()}", resp.attributes.toString().take(400))
             Result.success(Unit)
@@ -260,7 +315,18 @@ class IppLedmPrinterDevice(
             summary = "Create-Job $documentName",
             detail = "quality=${settings.quality.ippValue}, color=${settings.colorMode.ippValue}, media=${settings.paperSize.ippMedia}, copies=${settings.copies}",
         )
-        val createResp = postIpp(createBody).getOrNull()
+        val createResult = postIpp(
+            createBody,
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = 10_000,
+        )
+        val createError = createResult.exceptionOrNull()
+        if (createError != null && isHardNetworkFailure(createError)) {
+            logger.log("IPP", LogDirection.WARN, "Create-Job 网络不可达，中止重试", createError.message.orEmpty())
+            return Result.failure(createError)
+        }
+
+        val createResp = createResult.getOrNull()
         val createdJobId = createResp?.takeIf { it.isSuccess }?.firstInt("job-id")
 
         if (createdJobId != null) {
@@ -274,7 +340,11 @@ class IppLedmPrinterDevice(
                 documentBytes = payload,
                 requestId = nextId(),
             )
-            val sendResp = postIpp(sendBody, readTimeoutMs = 45_000) { fraction ->
+            val sendResp = postIpp(
+                sendBody,
+                connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = UPLOAD_READ_TIMEOUT_MS,
+            ) { fraction ->
                 onUploadProgress(0.20f + 0.75f * fraction)
             }.getOrElse { return Result.failure(it) }
             if (!sendResp.isSuccess) {
@@ -293,8 +363,8 @@ class IppLedmPrinterDevice(
             )
         }
 
-        // Fallback: single-request Print-Job
-        logger.log("IPP", LogDirection.INFO, "回退至 Print-Job 单包发送", createResp?.statusLabel() ?: "Create-Job 无响应")
+        // Fallback: single-request Print-Job when server rejects Create-Job (e.g. operation not supported)
+        logger.log("IPP", LogDirection.INFO, "回退至 Print-Job 单包发送", createResp?.statusLabel() ?: createError?.message.orEmpty())
         val printJobBody = IppCodec.buildPrintJob(
             printerUri = info.ippUri,
             jobName = documentName,
@@ -303,7 +373,11 @@ class IppLedmPrinterDevice(
             settings = settings,
             requestId = nextId(),
         )
-        val printResp = postIpp(printJobBody, readTimeoutMs = 45_000) { fraction ->
+        val printResp = postIpp(
+            printJobBody,
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = UPLOAD_READ_TIMEOUT_MS,
+        ) { fraction ->
             onUploadProgress(0.05f + 0.90f * fraction)
         }.getOrElse { return Result.failure(it) }
         if (!printResp.isSuccess) {
@@ -328,7 +402,8 @@ class IppLedmPrinterDevice(
             return Result.failure(IllegalArgumentException("无效的任务编号"))
         }
         val body = IppCodec.buildGetJobAttributes(info.ippUri, jobId, nextId())
-        val resp = postIpp(body).getOrElse { return Result.failure(it) }
+        val resp = postIpp(body, connectTimeoutMs = STATUS_CONNECT_TIMEOUT_MS, readTimeoutMs = STATUS_READ_TIMEOUT_MS)
+            .getOrElse { return Result.failure(it) }
         if (!resp.isSuccess) {
             return Result.failure(IllegalStateException("查询任务状态失败 (${resp.statusLabel()})"))
         }
@@ -366,7 +441,8 @@ class IppLedmPrinterDevice(
     override suspend fun cancelPrintJob(jobId: Int): Result<Unit> {
         val body = IppCodec.buildCancelJob(info.ippUri, jobId, nextId())
         logger.log("IPP", LogDirection.OUT, "Cancel-Job job-id=$jobId", info.ippUri)
-        val resp = postIpp(body).getOrElse { return Result.failure(it) }
+        val resp = postIpp(body, connectTimeoutMs = STATUS_CONNECT_TIMEOUT_MS, readTimeoutMs = STATUS_READ_TIMEOUT_MS)
+            .getOrElse { return Result.failure(it) }
         return if (resp.isSuccess) {
             logger.log("IPP", LogDirection.IN, "Cancel-Job完成 job-id=$jobId", resp.statusLabel())
             Result.success(Unit)
@@ -384,6 +460,8 @@ class IppLedmPrinterDevice(
             url = url,
             contentType = "text/xml; charset=utf-8",
             body = xml.encodeToByteArray(),
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = 10_000,
         ).getOrElse { return Result.failure(it) }
         if (!resp.isSuccessful) {
             return Result.failure(IllegalStateException("清洗指令未被接受 (HTTP ${resp.code})"))
@@ -401,6 +479,8 @@ class IppLedmPrinterDevice(
             url = url,
             contentType = "text/xml; charset=utf-8",
             body = xml.encodeToByteArray(),
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = 10_000,
         ).getOrElse { return Result.failure(it) }
         if (!resp.isSuccessful) {
             return Result.failure(IllegalStateException("校准会话创建失败 (HTTP ${resp.code})"))
@@ -417,7 +497,12 @@ class IppLedmPrinterDevice(
     }
 
     override suspend fun pollCalibrationStatus(sessionUrl: String): Result<CalibrationSession> {
-        val resp = http.request("GET", sessionUrl).getOrElse { return Result.failure(it) }
+        val resp = http.request(
+            method = "GET",
+            url = sessionUrl,
+            connectTimeoutMs = LEDM_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = LEDM_READ_TIMEOUT_MS,
+        ).getOrElse { return Result.failure(it) }
         if (!resp.isSuccessful) {
             return Result.failure(IllegalStateException("无法获取校准进度 (HTTP ${resp.code})"))
         }
@@ -427,8 +512,18 @@ class IppLedmPrinterDevice(
     }
 
     override suspend fun fetchWifiDirectInfo(): Result<WifiDirectConfig> {
-        val netAppsResp = http.request("GET", ledmHttpUrl(LedmCodec.PATH_NET_APPS)).getOrNull()
-        val profileResp = http.request("GET", ledmHttpsUrl(LedmCodec.PATH_WIFI_DIRECT_PROFILE)).getOrNull()
+        val netAppsResp = http.request(
+            method = "GET",
+            url = ledmHttpUrl(LedmCodec.PATH_NET_APPS),
+            connectTimeoutMs = LEDM_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = LEDM_READ_TIMEOUT_MS,
+        ).getOrNull()
+        val profileResp = http.request(
+            method = "GET",
+            url = ledmHttpsUrl(LedmCodec.PATH_WIFI_DIRECT_PROFILE),
+            connectTimeoutMs = LEDM_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = LEDM_READ_TIMEOUT_MS,
+        ).getOrNull()
         val combinedXml = buildString {
             netAppsResp?.takeIf { it.isSuccessful }?.let { append(it.bodyAsUtf8()) }
             profileResp?.takeIf { it.isSuccessful }?.let { append(it.bodyAsUtf8()) }
@@ -447,6 +542,8 @@ class IppLedmPrinterDevice(
             url = ledmHttpsUrl(LedmCodec.PATH_NET_APPS),
             contentType = "text/xml; charset=utf-8",
             body = LedmCodec.buildEnableDirectPrintXml().encodeToByteArray(),
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = 10_000,
         ).getOrElse { return Result.failure(it) }
         if (!step1.isSuccessful) {
             return Result.failure(IllegalStateException("启用直连打印失败 (HTTP ${step1.code})"))
@@ -457,6 +554,8 @@ class IppLedmPrinterDevice(
             url = ledmHttpsUrl(LedmCodec.PATH_NET_APPS_SECURE),
             contentType = "text/xml; charset=utf-8",
             body = LedmCodec.buildNetAppsSecureXml().encodeToByteArray(),
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = 10_000,
         ).getOrElse { return Result.failure(it) }
         if (!step2.isSuccessful) {
             return Result.failure(IllegalStateException("配置直连安全策略失败 (HTTP ${step2.code})"))
@@ -467,6 +566,8 @@ class IppLedmPrinterDevice(
             url = ledmHttpsUrl(LedmCodec.PATH_WIFI_DIRECT_PROFILE),
             contentType = "text/xml; charset=utf-8",
             body = LedmCodec.buildWifiDirectProfileXml(ssid, newPassword).encodeToByteArray(),
+            connectTimeoutMs = PROBE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = 10_000,
         ).getOrElse { return Result.failure(it) }
         if (!step3.isSuccessful) {
             return Result.failure(IllegalStateException("更新直连密码失败 (HTTP ${step3.code})"))
@@ -475,14 +576,47 @@ class IppLedmPrinterDevice(
         return Result.success(Unit)
     }
 
-    private suspend fun queryIppPrinterAttributes(): Result<IppCodec.IppResponse> {
+    private suspend fun getLedm(path: String): HttpResponseData? {
+        val url = ledmHttpUrl(path)
+        val result = http.request(
+            method = "GET",
+            url = url,
+            connectTimeoutMs = LEDM_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = LEDM_READ_TIMEOUT_MS,
+        )
+        val resp = result.getOrNull()
+        if (resp != null) {
+            if (resp.isSuccessful) {
+                ledmAvailable = true
+            } else if (resp.code == 404 || resp.code == 405) {
+                ledmAvailable = false
+                logger.log("LEDM", LogDirection.INFO, "设备未提供 $path (HTTP ${resp.code})，本会话将跳过 LEDM 轮询", url)
+            }
+            return resp
+        }
+        val err = result.exceptionOrNull()
+        ledmAvailable = false
+        logger.log(
+            channel = "LEDM",
+            direction = LogDirection.INFO,
+            summary = "LEDM 不可用，已切换纯 IPP 轮询",
+            detail = "$url -> ${err?.message.orEmpty()}",
+        )
+        return null
+    }
+
+    private suspend fun queryIppPrinterAttributes(
+        connectTimeoutMs: Int = STATUS_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = STATUS_READ_TIMEOUT_MS,
+    ): Result<IppCodec.IppResponse> {
         val body = IppCodec.buildGetPrinterAttributes(info.ippUri, nextId())
-        return postIpp(body)
+        return postIpp(body, connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
     }
 
     private suspend fun postIpp(
         body: ByteArray,
-        readTimeoutMs: Int = 15_000,
+        connectTimeoutMs: Int = PROBE_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = 10_000,
         onUploadProgress: ((Float) -> Unit)? = null,
     ): Result<IppCodec.IppResponse> {
         val resp = http.request(
@@ -490,13 +624,34 @@ class IppLedmPrinterDevice(
             url = info.ippHttpUrl,
             contentType = "application/ipp",
             body = body,
+            connectTimeoutMs = connectTimeoutMs,
             readTimeoutMs = readTimeoutMs,
             onUploadProgress = onUploadProgress,
-        ).getOrElse { return Result.failure(it) }
+        ).getOrElse { err ->
+            logger.log(
+                channel = "IPP",
+                direction = LogDirection.WARN,
+                summary = err.message?.takeIf { it.isNotBlank() } ?: "IPP 请求失败",
+                detail = info.ippHttpUrl,
+            )
+            return Result.failure(err)
+        }
         if (!resp.isSuccessful) {
-            return Result.failure(IllegalStateException("IPP 请求返回 HTTP ${resp.code}"))
+            val msg = "IPP 请求返回 HTTP ${resp.code}"
+            logger.log("IPP", LogDirection.WARN, msg, info.ippHttpUrl)
+            return Result.failure(IllegalStateException(msg))
         }
         return IppCodec.parseResponse(resp.body)
+    }
+
+    private fun isHardNetworkFailure(error: Throwable): Boolean {
+        val msg = error.message.orEmpty()
+        return "超时" in msg ||
+            "拒绝连接" in msg ||
+            "无法路由" in msg ||
+            "无法解析" in msg ||
+            "timeout" in msg.lowercase() ||
+            "refused" in msg.lowercase()
     }
 
     private fun mapMarkerColorKey(name: String, hexColor: String): String {
@@ -511,5 +666,15 @@ class IppLedmPrinterDevice(
             "drum" in n || "opc" in n -> "opc"
             else -> "black"
         }
+    }
+
+    companion object {
+        const val PROBE_CONNECT_TIMEOUT_MS = 3_000
+        const val PROBE_READ_TIMEOUT_MS = 6_000
+        const val STATUS_CONNECT_TIMEOUT_MS = 2_500
+        const val STATUS_READ_TIMEOUT_MS = 5_000
+        const val LEDM_CONNECT_TIMEOUT_MS = 2_000
+        const val LEDM_READ_TIMEOUT_MS = 3_500
+        const val UPLOAD_READ_TIMEOUT_MS = 45_000
     }
 }

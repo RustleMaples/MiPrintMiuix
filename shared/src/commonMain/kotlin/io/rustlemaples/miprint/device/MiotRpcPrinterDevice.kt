@@ -17,6 +17,9 @@ import io.rustlemaples.miprint.protocol.transport.HttpTransport
  * Device driver for MIoT/HIoT-family Xiaomi printers (hannto.printer.rmy, hannto.printer.lager).
  * Uses real IPP/2.0 for local print job submission/cancellation and Hannto JSON-RPC payloads
  * verified from HiotMethodApi / MethodSpecApi for extended maintenance & laser controls.
+ *
+ * Caches local :8080/rpc reachability so unreachable cloud-only models fall back
+ * immediately to IPP without stalling every status/consumable poll.
  */
 class MiotRpcPrinterDevice(
     override val info: DiscoveredPrinter,
@@ -26,31 +29,40 @@ class MiotRpcPrinterDevice(
     private val ippFallback = IppLedmPrinterDevice(info, http, logger)
     private var requestSeq = 1
 
-    private fun localRpcUrl(): String = "http://${info.host}:8080/rpc"
+    @Volatile
+    private var rpcAvailable: Boolean? = null
 
-    override suspend fun probeDevice(): Result<DeviceDetails> =
-        ippFallback.probeDevice()
+    private fun localRpcUrl(): String = "http://${info.urlHost}:8080/rpc"
+
+    override suspend fun probeDevice(): Result<DeviceDetails> {
+        rpcAvailable = null
+        return ippFallback.probeDevice()
+    }
 
     override suspend fun fetchStatus(): Result<PrinterStatusSnapshot> {
-        val rpc = postRpc(HanntoRpcCodec.buildGetPropsRequest(requestId = requestSeq++)).getOrNull()
-        if (rpc != null) {
-            val parsed = HanntoRpcCodec.parseStatusFromProps(rpc, currentTimeMillis()).getOrNull()
-            if (parsed != null) return Result.success(parsed)
+        if (rpcAvailable != false) {
+            val rpc = postRpc(HanntoRpcCodec.buildGetPropsRequest(requestId = requestSeq++)).getOrNull()
+            if (rpc != null) {
+                val parsed = HanntoRpcCodec.parseStatusFromProps(rpc, currentTimeMillis()).getOrNull()
+                if (parsed != null) return Result.success(parsed)
+            }
         }
         return ippFallback.fetchStatus()
     }
 
     override suspend fun fetchConsumables(): Result<List<ConsumableItem>> {
-        val rpc = postRpc(HanntoRpcCodec.buildGetPropsRequest(requestId = requestSeq++)).getOrNull()
-        if (rpc != null) {
-            val parsed = HanntoRpcCodec.parseConsumablesFromProps(rpc).getOrNull()
-            if (!parsed.isNullOrEmpty()) return Result.success(parsed)
+        if (rpcAvailable != false) {
+            val rpc = postRpc(HanntoRpcCodec.buildGetPropsRequest(requestId = requestSeq++)).getOrNull()
+            if (rpc != null) {
+                val parsed = HanntoRpcCodec.parseConsumablesFromProps(rpc).getOrNull()
+                if (!parsed.isNullOrEmpty()) return Result.success(parsed)
+            }
         }
         return ippFallback.fetchConsumables()
     }
 
     override suspend fun fetchQuietMode(): Result<Boolean?> =
-        fetchStatus().map { it.quietMode }
+        ippFallback.fetchQuietMode()
 
     override suspend fun setQuietMode(enabled: Boolean): Result<Boolean> =
         Result.failure(UnsupportedOperationException("该 MIoT 机型未开放本地 QuietPrintMode 接口"))
@@ -117,14 +129,23 @@ class MiotRpcPrinterDevice(
             url = localRpcUrl(),
             contentType = "application/json; charset=utf-8",
             body = jsonBody.encodeToByteArray(),
-            connectTimeoutMs = 3_000,
-            readTimeoutMs = 8_000,
-        ).getOrElse {
+            connectTimeoutMs = 1_500,
+            readTimeoutMs = 2_500,
+        ).getOrElse { err ->
+            rpcAvailable = false
+            logger.log(
+                channel = "MIoT-RPC",
+                direction = LogDirection.INFO,
+                summary = "本地 RPC 不可达，已切换纯 IPP",
+                detail = "${localRpcUrl()} -> ${err.message.orEmpty()}",
+            )
             return Result.failure(IllegalStateException("本地 MIoT RPC 不可达（云端型号需官方账号授权）"))
         }
         return if (resp.isSuccessful) {
+            rpcAvailable = true
             Result.success(resp.bodyAsUtf8())
         } else {
+            if (resp.code == 404 || resp.code == 405) rpcAvailable = false
             Result.failure(IllegalStateException("RPC 返回 HTTP ${resp.code}"))
         }
     }

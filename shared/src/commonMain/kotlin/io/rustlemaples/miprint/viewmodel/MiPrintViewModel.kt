@@ -100,6 +100,7 @@ class MiPrintViewModel(
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
     private var activeDevice: PrinterDevice? = null
+    private var connectJob: Job? = null
     private var pollingJob: Job? = null
     private var logSequence = 1L
 
@@ -189,6 +190,7 @@ class MiPrintViewModel(
 
     fun connectPrinter(printer: DiscoveredPrinter, switchToPrint: Boolean = false) {
         stopDiscovery()
+        connectJob?.cancel()
         pollingJob?.cancel()
 
         val device = PrinterDeviceFactory.create(printer, httpTransport, logger)
@@ -223,36 +225,67 @@ class MiPrintViewModel(
 
         onPrinterConnectedCallback?.invoke(printer)
 
-        scope.launch {
-            val details = device.probeDevice().getOrNull()
+        connectJob = scope.launch {
+            val probeResult = device.probeDevice()
+            val details = probeResult.getOrNull()
+
+            if (details == null) {
+                // Short-circuit immediately instead of chaining 3 more sequential timeout calls.
+                val reason = probeResult.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                    ?: "离线，无法访问设备"
+                _uiState.update { state ->
+                    state.copy(
+                        isConnecting = false,
+                        lastConnectedSummary = "${printer.name} (${printer.host})",
+                        deviceDetails = DeviceDetails(
+                            modelName = printer.model.displayName,
+                            ipAddress = printer.host,
+                            supportedFormats = printer.supportedFormats,
+                            supportedQualities = printer.model.supportedQualities,
+                        ),
+                        status = PrinterStatusSnapshot(
+                            runState = PrinterRunState.OFFLINE,
+                            stateMessage = reason,
+                            timestampMs = currentTimeMillis(),
+                        ),
+                        consumables = emptyList(),
+                        lastNotice = reason,
+                    )
+                }
+                emitNotice(reason)
+                startPollingLoop(device, startOffline = true)
+                return@launch
+            }
+
+            // Reuse quietMode from probeDevice() instead of re-fetching ProductConfigDyn.xml.
             val status = device.fetchStatus().getOrNull()
             val consumables = device.fetchConsumables().getOrDefault(emptyList())
-            val quiet = details?.quietMode ?: status?.quietMode ?: device.fetchQuietMode().getOrNull()
+            val quiet = details.quietMode ?: status?.quietMode
 
-            val online = details != null || (status != null && status.runState != PrinterRunState.OFFLINE)
             _uiState.update { state ->
                 state.copy(
                     isConnecting = false,
                     lastConnectedSummary = "${printer.name} (${printer.host})",
-                    deviceDetails = details ?: DeviceDetails(
-                        modelName = printer.model.displayName,
-                        ipAddress = printer.host,
-                        supportedFormats = printer.supportedFormats,
-                        supportedQualities = printer.model.supportedQualities,
-                    ),
+                    deviceDetails = details,
                     status = status ?: PrinterStatusSnapshot(
-                        runState = PrinterRunState.OFFLINE,
-                        stateMessage = "离线",
+                        runState = PrinterRunState.IDLE,
+                        stateMessage = PrinterRunState.IDLE.label,
+                        quietMode = quiet,
                         timestampMs = currentTimeMillis(),
                     ),
                     consumables = consumables,
                     quietMode = quiet ?: state.quietMode,
-                    lastNotice = if (online) "已连接 ${printer.name}" else "离线，无法访问设备",
+                    lastNotice = "已连接 ${printer.name}",
                 )
             }
-            emitNotice(if (online) "已连接 ${printer.name}" else "设备暂未响应，请检查网络")
-            startPollingLoop(device)
+            emitNotice("已连接 ${printer.name}")
+            startPollingLoop(device, startOffline = false)
         }
+    }
+
+    fun retryConnect() {
+        val printer = _uiState.value.connectedPrinter ?: return
+        connectPrinter(printer)
     }
 
     fun connectManualIp(host: String, portText: String, model: PrinterModel) {
@@ -290,6 +323,8 @@ class MiPrintViewModel(
     }
 
     fun disconnect() {
+        connectJob?.cancel()
+        connectJob = null
         pollingJob?.cancel()
         pollingJob = null
         activeDevice = null
@@ -644,21 +679,40 @@ class MiPrintViewModel(
         _uiState.update { it.copy(protocolLogs = emptyList()) }
     }
 
-    private fun startPollingLoop(device: PrinterDevice) {
+    private fun startPollingLoop(device: PrinterDevice, startOffline: Boolean = false) {
         pollingJob?.cancel()
         pollingJob = scope.launch {
+            var offlineStreak = if (startOffline) 1 else 0
             while (isActive) {
-                delay(4_000L)
+                val intervalMs = when {
+                    offlineStreak == 0 -> 4_500L
+                    offlineStreak == 1 -> 10_000L
+                    offlineStreak == 2 -> 20_000L
+                    else -> 30_000L
+                }
+                delay(intervalMs)
                 val status = device.fetchStatus().getOrNull()
                 if (status != null) {
+                    val isOffline = status.runState == PrinterRunState.OFFLINE
+                    offlineStreak = if (isOffline) (offlineStreak + 1).coerceAtMost(4) else 0
                     _uiState.update { state ->
+                        // Keep previous specific failure message if still offline
+                        val merged = if (isOffline && state.status.runState == PrinterRunState.OFFLINE && state.status.stateMessage != "离线") {
+                            status.copy(stateMessage = state.status.stateMessage)
+                        } else {
+                            status
+                        }
                         state.copy(
-                            status = status,
+                            status = merged,
                             quietMode = status.quietMode ?: state.quietMode,
                             lowHumidityMode = status.lowHumidityMode ?: state.lowHumidityMode,
                         )
                     }
+                } else {
+                    offlineStreak = (offlineStreak + 1).coerceAtMost(4)
                 }
+                if (offlineStreak > 0) continue
+
                 val job = _uiState.value.activeJob
                 if (job != null && job.jobId > 0 && job.phase in setOf(PrintJobPhase.PENDING, PrintJobPhase.PROCESSING, PrintJobPhase.PAUSED)) {
                     device.queryJobStatus(job.jobId).onSuccess { updated ->
@@ -689,6 +743,7 @@ class MiPrintViewModel(
 
     fun dispose() {
         stopDiscovery()
+        connectJob?.cancel()
         pollingJob?.cancel()
         scope.cancel()
     }
