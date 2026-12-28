@@ -28,6 +28,8 @@ kotlin {
             api(libs.miuix.nav)
             api(libs.miuix.icons.symbol)
             api(libs.miuix.squircle)
+            api(libs.miuix.blur)
+            api(libs.miuix.glass)
             implementation(libs.jetbrains.compose.foundation)
             implementation(libs.jetbrains.lifecycle.viewmodel)
             implementation(libs.jetbrains.lifecycle.viewmodel.compose)

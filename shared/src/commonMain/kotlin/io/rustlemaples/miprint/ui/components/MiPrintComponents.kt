@@ -6,9 +6,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -16,11 +18,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.LinearProgressIndicator
 import top.yukonga.miuix.kmp.basic.ProgressIndicatorDefaults
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.squircle.squircleBackground
+import top.yukonga.miuix.kmp.symbol.Symbol
+import top.yukonga.miuix.kmp.symbol.SymbolWeights
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.PressFeedbackType
 
 /**
  * Smoothly animated Miuix LinearProgressIndicator so print progress, transfer progress,
@@ -85,6 +92,74 @@ fun StatusPill(
     }
 }
 
+/**
+ * HyperOS Bento quick-action card modeled after KernelSU / XMillet Miuix dashboards.
+ */
+@Composable
+fun BentoActionCard(
+    symbol: VariableSymbol,
+    title: String,
+    summary: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    accent: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val iconColor = when {
+        !enabled -> MiuixTheme.colorScheme.disabledOnSurface
+        accent -> MiuixTheme.colorScheme.primary
+        else -> MiuixTheme.colorScheme.onSurface
+    }
+    val titleColor = if (enabled) MiuixTheme.colorScheme.onSurface else MiuixTheme.colorScheme.disabledOnSurface
+    val summaryColor = if (enabled) MiuixTheme.colorScheme.onSurfaceVariantSummary else MiuixTheme.colorScheme.disabledOnSurface
+
+    Card(
+        modifier = modifier,
+        insideMargin = PaddingValues(16.dp),
+        pressFeedbackType = if (enabled) PressFeedbackType.Tilt else PressFeedbackType.None,
+        showIndication = enabled,
+        onClick = if (enabled) onClick else null,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .squircleBackground(
+                        color = if (accent && enabled) {
+                            MiuixTheme.colorScheme.primaryContainer
+                        } else {
+                            MiuixTheme.colorScheme.secondaryContainer
+                        },
+                        cornerRadius = 11.dp,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Symbol(
+                    symbol = symbol,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                    weight = SymbolWeights.Medium,
+                    tint = iconColor,
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MiuixTheme.textStyles.headline1,
+                    color = titleColor,
+                    maxLines = 1,
+                )
+                Text(
+                    text = summary,
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = summaryColor,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun ConsumableLevelRow(
     label: String,
@@ -103,7 +178,7 @@ fun ConsumableLevelRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(

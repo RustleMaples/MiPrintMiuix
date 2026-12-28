@@ -9,7 +9,9 @@ data class PickedDocument(
     val pageCount: Int,
     val fileSizeBytes: Long,
     val payloadBytes: ByteArray,
+    val sourceFormatLabel: String = if (mimeType.equals("application/pdf", true)) "PDF" else "图片",
     val previewBitmap: ImageBitmap? = null,
+    val previewPages: List<ImageBitmap> = listOfNotNull(previewBitmap),
 ) {
     val isPdf: Boolean get() = mimeType.equals("application/pdf", ignoreCase = true)
 
@@ -31,6 +33,7 @@ data class PickedDocument(
             mimeType == other.mimeType &&
             pageCount == other.pageCount &&
             fileSizeBytes == other.fileSizeBytes &&
+            sourceFormatLabel == other.sourceFormatLabel &&
             payloadBytes.contentEquals(other.payloadBytes)
     }
 
@@ -40,6 +43,7 @@ data class PickedDocument(
         result = 31 * result + mimeType.hashCode()
         result = 31 * result + pageCount
         result = 31 * result + fileSizeBytes.hashCode()
+        result = 31 * result + sourceFormatLabel.hashCode()
         result = 31 * result + payloadBytes.contentHashCode()
         return result
     }

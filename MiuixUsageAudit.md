@@ -1,73 +1,59 @@
-# Miuix 使用审计报告 (`MiuixUsageAudit.md`)
+# Miuix 使用审计报告 (`MiuixUsageAudit.md`) — v2.0
 
 ## 1. 依赖与版本说明
 
 - **Maven Group**: `top.yukonga.miuix.kmp`
-- **实际使用版本**: **`0.9.5-rc06`**（Maven Central 截至 2026-12-28 的最新可解析 HyperOS 4 时代模块化版本；说明：`4.0.0` 版本号在 Maven Central 尚不存在，`v0.9.5-rc07` 仅存在于 Git Tag 尚未发布至 Maven Central，`miuix-icons-symbol` 自 `0.9.5-rc03` 起提供）。
+- **实际使用版本**: **`0.9.5-rc06`**（Maven Central 截至 2026-12-28 的最新可解析 HyperOS 4 时代模块化版本；`4.0.0` 在 Maven Central 不存在，`v0.9.5-rc07` 仅在 Git Tag 尚未发布至 Maven Central）。
 - **显式声明模块**（`gradle/libs.versions.toml` + `shared/build.gradle.kts`）：
-  - `miuix-ui`
-  - `miuix-preference`
-  - `miuix-nav`
-  - `miuix-icons-symbol`
-  - `miuix-squircle`
+  - `miuix-ui`、`miuix-preference`、`miuix-nav`、`miuix-icons-symbol`、`miuix-squircle`、`miuix-blur`、`miuix-glass`
+- **参考的社区深度 Miuix 实践**：
+  - `tiann/KernelSU`：`GlassTopAppBar(progressiveBlur = true)`、`GlassNavigationRail` 动态 `RailInsets`、`HomeMiuix` 水印 Hero 状态卡 + `PressFeedbackType.Tilt`、`scrollEndHaptic()` + `overscrollEffect = null`
+  - `univers629/XMillet`：`ThemeController` + 动态 `enableEdgeToEdge` 系统栏配色同步、无分割线分组卡片、Bento 快捷动作卡
+  - `compose-miuix-ui/miuix` 官方示例：`rememberLayerBackdrop` + `layerBackdrop`、`PullToRefresh`、`GlassDialog` + `GlassDialogButton`、`GlassTabRow`、`navTransitionSource` 容器展开转场
+- **兼容策略**：`AndroidManifest.xml` 声明 `<uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />`，运行时通过 `isRuntimeShaderSupported()` 自动判断；Android 13+ 呈现原生液态玻璃实时模糊，低版本自动降级为纯色表面，保留 `minSdk = 26`。
 - **Material 混用计数**: **0**（全工程零 `androidx.compose.material*`、零 `org.jetbrains.compose.material*`、零 `AlertDialog`、零硬编码 `fontSize`）。
 
 ---
 
 ## 2. 逐页面 Miuix 组件与源码映射
 
-### 2.1 应用外壳与自适应导航（`shared/src/commonMain/kotlin/io/rustlemaples/miprint/ui/MiPrintApp.kt`）
-| UI 元素 | Miuix 组件 | 所属模块 / 包 |
-| --- | --- | --- |
-| 根主题 | `MiuixTheme(colors = darkColorScheme()/lightColorScheme())` | `miuix-ui` (`top.yukonga.miuix.kmp.theme`) |
-| 页面路由与返回栈 | `NavDisplay`, `NavController`, `rememberNavBackStack` | `miuix-nav` (`top.yukonga.miuix.kmp.nav.core`) |
-| 主外壳 | `Scaffold`（内置 `MiuixPopupHost()` 宿主） | `miuix-ui` (`top.yukonga.miuix.kmp.basic`) |
-| 顶部栏与折叠滚动 | `TopAppBar`, `MiuixScrollBehavior` | `miuix-ui` (`top.yukonga.miuix.kmp.basic`) |
-| 手机竖屏底栏（`< 640.dp`） | `NavigationBar`, `NavigationBarItem` | `miuix-ui` (`top.yukonga.miuix.kmp.basic`) |
-| 平板/横屏侧栏（`>= 640.dp`） | `NavigationRail`, `NavigationRailItem`, `rememberNavigationRailState` | `miuix-ui` (`top.yukonga.miuix.kmp.basic`) |
-| 提示条宿主 | `SnackbarHost`, `SnackbarHostState` | `miuix-ui` (`top.yukonga.miuix.kmp.basic`) |
-| 顶部操作按钮 | `IconButton` | `miuix-ui` (`top.yukonga.miuix.kmp.basic`) |
-| 图标 | `Symbol`, `MiuixIcons.Symbol.*`, `toImageVector` | `miuix-icons-symbol` (`top.yukonga.miuix.kmp.symbol`) |
+### 2.1 应用外壳与液态玻璃导航（`shared/src/commonMain/kotlin/io/rustlemaples/miprint/ui/MiPrintApp.kt`）
+- `MiuixTheme(controller = ThemeController(...))`（支持跟随系统 / 浅色 / 深色 / 莫奈取色）
+- `NavDisplay` / `NavController` / `rememberNavBackStack`（`miuix-nav`）
+- `Scaffold`（根级承载 `MiuixPopupHost()` 与 `SnackbarHost`；各子页 `popupHost = {}` 保证弹窗渲染在最顶层）
+- `HorizontalPager` + `springAnimateToPage`（原生弹簧切页）
+- `GlassNavigationBar` / `GlassNavigationItem`（手机竖屏 `< 640.dp` 悬浮玻璃胶囊底栏）
+- `GlassNavigationRail` / `rememberGlassNavigationRailState`（平板/横屏 `>= 640.dp` 可折叠液态玻璃侧栏 + 动态 `DynamicRailInsets`）
+- `rememberLayerBackdrop` / `Modifier.layerBackdrop`（`miuix-blur`）
 
-### 2.2 公共组件（`shared/src/commonMain/kotlin/io/rustlemaples/miprint/ui/components/MiPrintComponents.kt`）
-| UI 元素 | Miuix 组件 | 特性说明 |
-| --- | --- | --- |
-| 平滑进度条 (`SmoothProgressBar`) | `LinearProgressIndicator` + `ProgressIndicatorDefaults` | 通过 `animateFloatAsState` 平滑过渡打印/传输/耗材进度 |
-| 中性状态胶囊 (`StatusPill`) | `Text` + `Modifier.squircleBackground` | `miuix-squircle` 连续曲率圆角 + 次要中性色，避免刺眼红框 |
-| 耗材余量行 (`ConsumableLevelRow`) | `Text` + `SmoothProgressBar` | 统一走 `MiuixTheme.textStyles` |
+### 2.2 公共组件（`MiuixChrome.kt`, `MiPrintComponents.kt`）
+- `SmoothProgressBar`：`LinearProgressIndicator` + `animateFloatAsState` 平滑过渡
+- `StatusPill`：`Text` + `Modifier.squircleBackground`（中性次要色，克制异常态）
+- `BentoActionCard`：`Card(pressFeedbackType = PressFeedbackType.Tilt)` + `squircleBackground` 图标底块
+- `ConsumableLevelRow`：`Text` + `SmoothProgressBar`
 
-### 2.3 页面 1：设备发现与连接（`shared/src/commonMain/kotlin/io/rustlemaples/miprint/ui/screens/DevicesScreen.kt`）
-- 分组与容器：`SmallTitle`、`Card`（开启 `PressFeedbackType.Tilt` 倾斜反馈）、`HorizontalDivider`
-- 列表与设置项：`BasicComponent`、`ArrowPreference`（扫描、Wi-Fi Direct、手动添加 IP）
-- 表单与按钮：`Button`（含 `ButtonDefaults.buttonColorsPrimary()`）、`TextButton`、`TextField`、`Text`
-- 弹窗宿主：`OverlayDialog`（手动 IP 添加弹窗，内部使用 `OverlayDropdownPreference` 选择机型）
-- 物理滚动：`Modifier.overScrollVertical()`；`>= 840.dp` 自动切换双栏布局
+### 2.3 设备页（`DevicesScreen.kt`）
+- `GlassTopAppBar(progressiveBlur = true)` + `GlassIconButton` + `MiuixScrollBehavior`
+- `PullToRefresh`（下拉扫描局域网打印机）
+- `LazyColumn(overscrollEffect = null)` + `scrollEndHaptic()` + `overScrollVertical()`
+- Hero 状态卡：`Card(pressFeedbackType = PressFeedbackType.Tilt)` + 低透明度水印 `Symbol(MiuixIcons.Symbol.Printer)` + `StatusPill` + `SmoothProgressBar` + `TextButton`
+- 双列 Bento 快捷卡：`Wi-Fi Direct` / `手动添加 IP`
+- 手动添加弹窗：`GlassDialog` + `TextField` + `GlassDropdownPreference` + `GlassDialogButton`（`Normal` / `Primary`）
 
-### 2.4 页面 2：打印预览与参数设置（`shared/src/commonMain/kotlin/io/rustlemaples/miprint/ui/screens/PrintPreviewScreen.kt`）
-- 预览容器：`Card(pressFeedbackType = PressFeedbackType.Tilt)` + `squircleBackground` / `squircleClip`
-- 打印质量（`print-quality`）：`RadioButtonPreference`（草稿 `3` / 标准 `4` / 高质量 `5`）
-- 打印份数：`SliderPreference`
-- 纸张尺寸 / 色彩模式 / 方向 / 缩放 / 浓度：`OverlayDropdownPreference`
-- 排版开关：双面打印使用 `SwitchPreference`，逐份与逆序使用 `CheckboxPreference`
-- 离线提示：`BasicComponent`
-- 物理滚动：`Modifier.overScrollVertical()`；`>= 840.dp` 自动切换左预览右参数双栏布局
+### 2.4 打印预览页（`PrintPreviewScreen.kt`）
+- `GlassTopAppBar(progressiveBlur = true)` + `LazyColumn(overscrollEffect = null)` + `scrollEndHaptic()` + `overScrollVertical()`
+- 多页预览卡：`Card` + `squircleClip` + `InfiniteProgressIndicator`（排版加载中）+ `GlassIconButton` 翻页 + `StatusPill` 格式标签（`DOCX`/`DOC`/`PDF`/`XLSX`/`PPTX`/`图片`/`TXT`）+ `SmoothProgressBar` + `TextButton(colors = ButtonDefaults.textButtonColorsPrimary())`
+- 双列 Bento 选择卡：`选择图片`（支持多选合并 PDF）/ `选择文档`（PDF / DOC / DOCX / XLSX / PPTX / TXT / MD / CSV / RTF）
+- 打印质量：`GlassTabRow`（`print-quality` `3`/`4`/`5`）
+- 无分割线参数卡片：`SliderPreference`、`GlassDropdownPreference`（纸张/色彩/方向/缩放/浓度）、`SwitchPreference`（双面）、`CheckboxPreference`（逐份/逆序）
 
-### 2.5 页面 3：设备设置与进阶维护（`shared/src/commonMain/kotlin/io/rustlemaples/miprint/ui/screens/DeviceSettingsScreen.kt`）
-- 耗材卡片：`Card` + `ConsumableLevelRow` + `ArrowPreference`（刷新）
-- 安静模式（`QuietPrintMode`）：`SwitchPreference`
-- 默认打印质量：`OverlayDropdownPreference`
-- 低湿防卷纸模式（MIoT）：`SwitchPreference`
-- 喷头校准与清洗：`ArrowPreference` + `OverlayDialog` 二次确认
-- 设备信息（型号 / 固件 / 序列号 / IP）：`BasicComponent`
-- Wi-Fi Direct 密码修改：`ArrowPreference` + `OverlayDialog` + `TextField`
-- 协议日志入口：`ArrowPreference`（跳转至二级页面，主界面保持干净）
+### 2.5 设置与维护页（`DeviceSettingsScreen.kt`）
+- `GlassTopAppBar(progressiveBlur = true)` + `GlassIconButton` + 无分割线分组 `Card`
+- 耗材余量：`ConsumableLevelRow` + `ArrowPreference`
+- 进阶设置：`SwitchPreference`（安静模式 `QuietPrintMode`、低湿防卷纸）、`GlassDropdownPreference`（默认打印质量）
+- 外观与显示：`GlassDropdownPreference`（色彩主题 `ColorSchemeMode`）、`SwitchPreference`（液态玻璃模糊开关）
+- 维护与诊断：`ArrowPreference` + `navTransitionSource`（容器展开跳至喷头校准/协议日志）、`GlassDialog` + `GlassDialogButton`（清洗确认、Wi-Fi Direct 密码修改）
+- 快捷分享说明：`BasicComponent`（说明微信/系统 Direct Share 快捷方式）
 
-### 2.6 二级页面（`miuix-nav` 子路由）
-- `CalibrationWizardScreen.kt`：`Scaffold`、`TopAppBar`、`MiuixScrollBehavior`、`IconButton`、`SmallTitle`、`Card`、`BasicComponent`、`HorizontalDivider`、`SmoothProgressBar`、`StatusPill`、`Button`、`Modifier.overScrollVertical()`
-- `ProtocolDiagnosticsScreen.kt`：`Scaffold`、`TopAppBar`、`MiuixScrollBehavior`、`IconButton`、`SmallTitle`、`Card`、`BasicComponent`、`HorizontalDivider`、`StatusPill`、`Text`、`Modifier.overScrollVertical()`
-
----
-
-## 3. 排版与静态规范自检
-
-所有界面文字样式统一来源于 `MiuixTheme.textStyles`（`headline1`、`body1`、`body2`、`button`、`footnote1`、`footnote2`），未硬编码 `fontSize`；所有交互卡片使用 Miuix 内置 `TiltFeedback` 与 `overScrollVertical()` 弹性越界效果。
+### 2.6 二级页面（`CalibrationWizardScreen.kt`, `ProtocolDiagnosticsScreen.kt`）
+- `GlassTopAppBar(progressiveBlur = true)` + `GlassIconButton` 返回 + `LazyColumn(overscrollEffect = null)` + `scrollEndHaptic()` + `overScrollVertical()` + `BasicComponent` + `SmoothProgressBar` + `StatusPill` + `TextButton`

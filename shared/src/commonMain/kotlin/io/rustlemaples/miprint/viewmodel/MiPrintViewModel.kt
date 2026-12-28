@@ -26,6 +26,7 @@ import io.rustlemaples.miprint.protocol.model.ProtocolLogEntry
 import io.rustlemaples.miprint.protocol.model.TransportType
 import io.rustlemaples.miprint.protocol.model.WifiDirectConfig
 import io.rustlemaples.miprint.protocol.transport.HttpTransport
+import io.rustlemaples.miprint.ui.navigation.MainTab
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,12 +42,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 
 data class MiPrintUiState(
     val isScanning: Boolean = false,
     val discoveredPrinters: List<DiscoveredPrinter> = emptyList(),
     val connectedPrinter: DiscoveredPrinter? = null,
     val isConnecting: Boolean = false,
+    val lastConnectedSummary: String? = null,
     val status: PrinterStatusSnapshot = PrinterStatusSnapshot(
         runState = PrinterRunState.OFFLINE,
         stateMessage = "未连接",
@@ -60,6 +63,8 @@ data class MiPrintUiState(
     val lowHumidityMode: Boolean = false,
     val isUpdatingLowHumidity: Boolean = false,
     val selectedDocument: PickedDocument? = null,
+    val documentLoading: Boolean = false,
+    val previewPageIndex: Int = 0,
     val printSettings: PrintJobSettings = PrintJobSettings(),
     val activeJob: ActivePrintJob? = null,
     val isSubmittingJob: Boolean = false,
@@ -69,6 +74,9 @@ data class MiPrintUiState(
     val wifiDirectConfig: WifiDirectConfig = WifiDirectConfig(),
     val isLoadingWifiDirect: Boolean = false,
     val isUpdatingWifiPassword: Boolean = false,
+    val colorSchemeMode: ColorSchemeMode = ColorSchemeMode.System,
+    val enableGlassBlur: Boolean = true,
+    val requestedTab: MainTab? = null,
     val lastNotice: String? = null,
     val protocolLogs: List<ProtocolLogEntry> = emptyList(),
 )
@@ -81,6 +89,7 @@ class MiPrintViewModel(
     private val httpTransport: HttpTransport,
     private val startDiscoveryAction: (onUpdated: (List<DiscoveredPrinter>) -> Unit, onError: (String) -> Unit) -> Unit,
     private val stopDiscoveryAction: () -> Unit,
+    private val onPrinterConnectedCallback: ((DiscoveredPrinter) -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -108,6 +117,56 @@ class MiPrintViewModel(
         }
     }
 
+    fun setColorSchemeMode(mode: ColorSchemeMode) {
+        _uiState.update { it.copy(colorSchemeMode = mode) }
+    }
+
+    fun setEnableGlassBlur(enabled: Boolean) {
+        _uiState.update { it.copy(enableGlassBlur = enabled) }
+    }
+
+    fun setLastConnectedSummary(summary: String?) {
+        _uiState.update { it.copy(lastConnectedSummary = summary) }
+    }
+
+    fun consumeRequestedTab() {
+        _uiState.update { it.copy(requestedTab = null) }
+    }
+
+    fun selectPreviewPage(index: Int) {
+        val doc = _uiState.value.selectedDocument ?: return
+        val maxIdx = (doc.previewPages.size - 1).coerceAtLeast(0)
+        _uiState.update { it.copy(previewPageIndex = index.coerceIn(0, maxIdx)) }
+    }
+
+    fun onDocumentLoading(loading: Boolean) {
+        _uiState.update { it.copy(documentLoading = loading) }
+    }
+
+    fun onDocumentLoadFailed(reason: String) {
+        _uiState.update { it.copy(documentLoading = false) }
+        logger.log("DOC", LogDirection.WARN, "文档解析失败", reason)
+        emitNotice(reason)
+    }
+
+    fun onExternalDocumentImported(document: PickedDocument) {
+        _uiState.update {
+            it.copy(
+                selectedDocument = document,
+                documentLoading = false,
+                previewPageIndex = 0,
+                requestedTab = MainTab.PRINT,
+            )
+        }
+        logger.log(
+            "SHARE",
+            LogDirection.INFO,
+            "已接收 ${document.displayName} (${document.sourceFormatLabel})",
+            "mime=${document.mimeType}, pages=${document.pageCount}, size=${document.fileSizeBytes}",
+        )
+        emitNotice("已导入 ${document.displayName}（${document.pageCount} 页）")
+    }
+
     fun startDiscovery() {
         _uiState.update { it.copy(isScanning = true, lastNotice = null) }
         logger.log("mDNS", LogDirection.INFO, "开始扫描局域网打印机", "_ipp._tcp. / _ipps._tcp.")
@@ -128,7 +187,7 @@ class MiPrintViewModel(
         _uiState.update { it.copy(isScanning = false) }
     }
 
-    fun connectPrinter(printer: DiscoveredPrinter) {
+    fun connectPrinter(printer: DiscoveredPrinter, switchToPrint: Boolean = false) {
         stopDiscovery()
         pollingJob?.cancel()
 
@@ -157,9 +216,12 @@ class MiPrintViewModel(
                     paperSize = normalizedPaper,
                     colorMode = normalizedColor,
                 ),
+                requestedTab = if (switchToPrint) MainTab.PRINT else it.requestedTab,
                 lastNotice = null,
             )
         }
+
+        onPrinterConnectedCallback?.invoke(printer)
 
         scope.launch {
             val details = device.probeDevice().getOrNull()
@@ -171,6 +233,7 @@ class MiPrintViewModel(
             _uiState.update { state ->
                 state.copy(
                     isConnecting = false,
+                    lastConnectedSummary = "${printer.name} (${printer.host})",
                     deviceDetails = details ?: DeviceDetails(
                         modelName = printer.model.displayName,
                         ipAddress = printer.host,
@@ -245,8 +308,19 @@ class MiPrintViewModel(
     }
 
     fun onDocumentPicked(document: PickedDocument) {
-        _uiState.update { it.copy(selectedDocument = document) }
-        logger.log("DOC", LogDirection.INFO, "已选择 ${document.displayName}", "mime=${document.mimeType}, pages=${document.pageCount}, size=${document.fileSizeBytes}")
+        _uiState.update {
+            it.copy(
+                selectedDocument = document,
+                documentLoading = false,
+                previewPageIndex = 0,
+            )
+        }
+        logger.log(
+            "DOC",
+            LogDirection.INFO,
+            "已选择 ${document.displayName} (${document.sourceFormatLabel})",
+            "mime=${document.mimeType}, pages=${document.pageCount}, size=${document.fileSizeBytes}",
+        )
     }
 
     fun updatePrintQuality(quality: PrintQuality) {
@@ -304,7 +378,7 @@ class MiPrintViewModel(
             return
         }
         val doc = _uiState.value.selectedDocument ?: run {
-            emitNotice("请先选择图片或 PDF 文档")
+            emitNotice("请先选择图片或文档")
             return
         }
         if (_uiState.value.isSubmittingJob) return

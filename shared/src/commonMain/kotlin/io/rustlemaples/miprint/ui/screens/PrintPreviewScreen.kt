@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import io.rustlemaples.miprint.protocol.model.ColorMode
@@ -25,23 +26,37 @@ import io.rustlemaples.miprint.protocol.model.PrintJobPhase
 import io.rustlemaples.miprint.protocol.model.PrintQuality
 import io.rustlemaples.miprint.protocol.model.PrintScale
 import io.rustlemaples.miprint.protocol.model.PrinterModel
+import io.rustlemaples.miprint.ui.components.BentoActionCard
+import io.rustlemaples.miprint.ui.components.LocalBottomChromePadding
+import io.rustlemaples.miprint.ui.components.LocalRailCenterObstructionStart
+import io.rustlemaples.miprint.ui.components.LocalRailTitleAlpha
 import io.rustlemaples.miprint.ui.components.SmoothProgressBar
 import io.rustlemaples.miprint.ui.components.StatusPill
+import io.rustlemaples.miprint.ui.components.miuixPageHorizontalInsets
+import io.rustlemaples.miprint.ui.components.miuixPageTopBarInsets
+import io.rustlemaples.miprint.ui.components.rememberMiPrintBackdrop
 import io.rustlemaples.miprint.viewmodel.MiPrintUiState
 import top.yukonga.miuix.kmp.basic.BasicComponent
-import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
+import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
+import top.yukonga.miuix.kmp.glass.GlassIconButton
+import top.yukonga.miuix.kmp.glass.GlassTabRow
+import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.Back
 import top.yukonga.miuix.kmp.icon.symbol.Document
+import top.yukonga.miuix.kmp.icon.symbol.Next
 import top.yukonga.miuix.kmp.icon.symbol.Photos
 import top.yukonga.miuix.kmp.preference.CheckboxPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
-import top.yukonga.miuix.kmp.preference.RadioButtonPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.squircle.squircleBackground
@@ -50,15 +65,16 @@ import top.yukonga.miuix.kmp.symbol.Symbol
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 import kotlin.math.roundToInt
 
 @Composable
 fun PrintPreviewScreen(
     state: MiPrintUiState,
-    contentPadding: PaddingValues,
     isWideLayout: Boolean,
     onPickImage: () -> Unit,
-    onPickPdf: () -> Unit,
+    onPickDocument: () -> Unit,
+    onSelectPreviewPage: (Int) -> Unit,
     onQualityChange: (PrintQuality) -> Unit,
     onCopiesChange: (Int) -> Unit,
     onPaperSizeChange: (PaperSize) -> Unit,
@@ -72,142 +88,254 @@ fun PrintPreviewScreen(
     onSubmitPrint: () -> Unit,
     onCancelJob: () -> Unit,
 ) {
+    val scrollBehavior = MiuixScrollBehavior()
+    val backdrop = rememberMiPrintBackdrop()
+    val bottomChrome = LocalBottomChromePadding.current
     val model = state.connectedPrinter?.model ?: PrinterModel.GENERIC_IPP
 
-    val previewBlock: @Composable () -> Unit = {
-        PreviewSummarySection(
-            state = state,
-            onPickImage = onPickImage,
-            onPickPdf = onPickPdf,
-            onSubmitPrint = onSubmitPrint,
-            onCancelJob = onCancelJob,
-        )
-    }
-
-    val paramsBlock: @Composable () -> Unit = {
-        PrintParametersSection(
-            state = state,
-            model = model,
-            onQualityChange = onQualityChange,
-            onCopiesChange = onCopiesChange,
-            onPaperSizeChange = onPaperSizeChange,
-            onColorModeChange = onColorModeChange,
-            onOrientationChange = onOrientationChange,
-            onScaleChange = onScaleChange,
-            onDensityChange = onDensityChange,
-            onDuplexChange = onDuplexChange,
-            onCollateChange = onCollateChange,
-            onReverseOrderChange = onReverseOrderChange,
-        )
-    }
-
-    if (isWideLayout) {
-        Row(
+    Scaffold(
+        topBar = {
+            GlassTopAppBar(
+                title = "打印预览",
+                subtitle = state.selectedDocument?.let { "${it.sourceFormatLabel} · ${it.pageCount} 页" }
+                    ?: "支持 DOC / DOCX / PDF / 图片",
+                expandable = !isWideLayout,
+                progressiveBlur = true,
+                backdrop = backdrop,
+                scrollBehavior = scrollBehavior,
+                titleAlpha = LocalRailTitleAlpha.current,
+                centerObstructionStart = LocalRailCenterObstructionStart.current(),
+                contentModifier = Modifier.miuixPageTopBarInsets(),
+                defaultWindowInsetsPadding = false,
+            )
+        },
+        popupHost = {},
+        contentWindowInsets = miuixPageHorizontalInsets(),
+    ) { innerPadding ->
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(contentPadding)
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier),
         ) {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .overScrollVertical(),
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item { previewBlock() }
+            if (isWideLayout) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .scrollEndHaptic()
+                            .overScrollVertical()
+                            .nestedScroll(scrollBehavior.nestedScrollConnection),
+                        overscrollEffect = null,
+                        contentPadding = PaddingValues(top = 12.dp, bottom = bottomChrome + 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        item {
+                            PreviewCardSection(
+                                state = state,
+                                backdrop = backdrop,
+                                onSelectPreviewPage = onSelectPreviewPage,
+                                onSubmitPrint = onSubmitPrint,
+                                onCancelJob = onCancelJob,
+                            )
+                        }
+                        item {
+                            PickerBentoRow(onPickImage = onPickImage, onPickDocument = onPickDocument)
+                        }
+                    }
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .scrollEndHaptic()
+                            .overScrollVertical()
+                            .nestedScroll(scrollBehavior.nestedScrollConnection),
+                        overscrollEffect = null,
+                        contentPadding = PaddingValues(top = 12.dp, bottom = bottomChrome + 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        item {
+                            PrintParametersGroup(
+                                state = state,
+                                model = model,
+                                backdrop = backdrop,
+                                onQualityChange = onQualityChange,
+                                onCopiesChange = onCopiesChange,
+                                onPaperSizeChange = onPaperSizeChange,
+                                onColorModeChange = onColorModeChange,
+                                onOrientationChange = onOrientationChange,
+                                onScaleChange = onScaleChange,
+                                onDensityChange = onDensityChange,
+                                onDuplexChange = onDuplexChange,
+                                onCollateChange = onCollateChange,
+                                onReverseOrderChange = onReverseOrderChange,
+                            )
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .scrollEndHaptic()
+                        .overScrollVertical()
+                        .nestedScroll(scrollBehavior.nestedScrollConnection),
+                    overscrollEffect = null,
+                    contentPadding = PaddingValues(
+                        top = innerPadding.calculateTopPadding() + 12.dp,
+                        bottom = bottomChrome + 16.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item {
+                        Box(Modifier.padding(horizontal = 12.dp)) {
+                            PreviewCardSection(
+                                state = state,
+                                backdrop = backdrop,
+                                onSelectPreviewPage = onSelectPreviewPage,
+                                onSubmitPrint = onSubmitPrint,
+                                onCancelJob = onCancelJob,
+                            )
+                        }
+                    }
+                    item {
+                        Box(Modifier.padding(horizontal = 12.dp)) {
+                            PickerBentoRow(onPickImage = onPickImage, onPickDocument = onPickDocument)
+                        }
+                    }
+                    item {
+                        PrintParametersGroup(
+                            state = state,
+                            model = model,
+                            backdrop = backdrop,
+                            onQualityChange = onQualityChange,
+                            onCopiesChange = onCopiesChange,
+                            onPaperSizeChange = onPaperSizeChange,
+                            onColorModeChange = onColorModeChange,
+                            onOrientationChange = onOrientationChange,
+                            onScaleChange = onScaleChange,
+                            onDensityChange = onDensityChange,
+                            onDuplexChange = onDuplexChange,
+                            onCollateChange = onCollateChange,
+                            onReverseOrderChange = onReverseOrderChange,
+                        )
+                    }
+                }
             }
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .overScrollVertical(),
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item { paramsBlock() }
-            }
-        }
-    } else {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .overScrollVertical(),
-            contentPadding = PaddingValues(
-                top = contentPadding.calculateTopPadding() + 12.dp,
-                bottom = contentPadding.calculateBottomPadding() + 24.dp,
-                start = 12.dp,
-                end = 12.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item { previewBlock() }
-            item { paramsBlock() }
         }
     }
 }
 
 @Composable
-private fun PreviewSummarySection(
+private fun PreviewCardSection(
     state: MiPrintUiState,
-    onPickImage: () -> Unit,
-    onPickPdf: () -> Unit,
+    backdrop: LayerBackdrop?,
+    onSelectPreviewPage: (Int) -> Unit,
     onSubmitPrint: () -> Unit,
     onCancelJob: () -> Unit,
 ) {
     val doc = state.selectedDocument
     val printerName = state.connectedPrinter?.name ?: "未连接"
+    val previewPages = doc?.previewPages.orEmpty()
+    val safeIndex = state.previewPageIndex.coerceIn(0, (previewPages.size - 1).coerceAtLeast(0))
+    val currentBitmap = previewPages.getOrNull(safeIndex) ?: doc?.previewBitmap
 
-    SmallTitle("文档预览")
     Card(
         modifier = Modifier.fillMaxWidth(),
+        insideMargin = PaddingValues(16.dp),
         pressFeedbackType = PressFeedbackType.Tilt,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(220.dp)
+                    .height(250.dp)
                     .squircleBackground(
                         color = MiuixTheme.colorScheme.secondaryContainer,
-                        cornerRadius = 14.dp,
+                        cornerRadius = 16.dp,
                     )
-                    .squircleClip(14.dp),
+                    .squircleClip(16.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                if (doc?.previewBitmap != null) {
-                    Image(
-                        bitmap = doc.previewBitmap,
-                        contentDescription = doc.displayName,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().padding(8.dp),
-                    )
-                } else {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                when {
+                    state.documentLoading -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            InfiniteProgressIndicator()
+                            Text(
+                                text = "正在排版并生成预览…",
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
+                    }
+                    currentBitmap != null -> {
+                        Image(
+                            bitmap = currentBitmap,
+                            contentDescription = doc?.displayName,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize().padding(8.dp),
+                        )
+                    }
+                    else -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Symbol(
+                                symbol = MiuixIcons.Symbol.Document,
+                                contentDescription = null,
+                                modifier = Modifier.size(38.dp),
+                                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                            Text(
+                                text = "支持图片、PDF、DOC、DOCX、XLSX、PPTX",
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (previewPages.size > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GlassIconButton(
+                        onClick = { if (safeIndex > 0) onSelectPreviewPage(safeIndex - 1) },
+                        backdrop = backdrop,
                     ) {
                         Symbol(
-                            symbol = MiuixIcons.Symbol.Document,
-                            contentDescription = null,
-                            modifier = Modifier.size(36.dp),
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            symbol = MiuixIcons.Symbol.Back,
+                            contentDescription = "上一页",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (safeIndex > 0) MiuixTheme.colorScheme.onSurface else MiuixTheme.colorScheme.disabledOnSurface,
                         )
-                        Text(
-                            text = if (doc == null) "选择图片或 PDF 开始预览" else "已就绪，可直接打印",
-                            style = MiuixTheme.textStyles.body2,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    }
+                    StatusPill(text = "第 ${safeIndex + 1} / ${doc?.pageCount ?: previewPages.size} 页")
+                    GlassIconButton(
+                        onClick = { if (safeIndex < previewPages.lastIndex) onSelectPreviewPage(safeIndex + 1) },
+                        backdrop = backdrop,
+                    ) {
+                        Symbol(
+                            symbol = MiuixIcons.Symbol.Next,
+                            contentDescription = "下一页",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (safeIndex < previewPages.lastIndex) MiuixTheme.colorScheme.onSurface else MiuixTheme.colorScheme.disabledOnSurface,
                         )
                     }
                 }
             }
 
-            // Clean, readable summary row (never raw JSON/stack traces).
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -235,9 +363,8 @@ private fun PreviewSummarySection(
                     )
                 }
                 StatusPill(
-                    text = state.activeJob?.phase?.label ?: state.status.runState.label,
-                    emphasized = state.activeJob?.phase == PrintJobPhase.PROCESSING ||
-                        state.activeJob?.phase == PrintJobPhase.UPLOADING,
+                    text = doc?.sourceFormatLabel ?: state.status.runState.label,
+                    emphasized = doc != null,
                 )
             }
 
@@ -256,73 +383,55 @@ private fun PreviewSummarySection(
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
                         if (job.phase in setOf(PrintJobPhase.UPLOADING, PrintJobPhase.PENDING, PrintJobPhase.PROCESSING, PrintJobPhase.PAUSED)) {
-                            TextButton(
-                                text = "取消任务",
-                                onClick = onCancelJob,
-                            )
+                            TextButton(text = "取消任务", onClick = onCancelJob)
                         }
                     }
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Button(
-                    onClick = onPickImage,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Symbol(
-                        symbol = MiuixIcons.Symbol.Photos,
-                        contentDescription = null,
-                        modifier = Modifier.padding(end = 6.dp).size(18.dp),
-                        tint = MiuixTheme.colorScheme.onSecondaryVariant,
-                    )
-                    Text(
-                        text = "选图片",
-                        style = MiuixTheme.textStyles.button,
-                        color = MiuixTheme.colorScheme.onSecondaryVariant,
-                    )
-                }
-                Button(
-                    onClick = onPickPdf,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Symbol(
-                        symbol = MiuixIcons.Symbol.Document,
-                        contentDescription = null,
-                        modifier = Modifier.padding(end = 6.dp).size(18.dp),
-                        tint = MiuixTheme.colorScheme.onSecondaryVariant,
-                    )
-                    Text(
-                        text = "选 PDF",
-                        style = MiuixTheme.textStyles.button,
-                        color = MiuixTheme.colorScheme.onSecondaryVariant,
-                    )
-                }
-            }
-
-            Button(
+            TextButton(
+                text = if (state.isSubmittingJob) "正在发送…" else "开始打印",
                 onClick = onSubmitPrint,
-                enabled = state.connectedPrinter != null && doc != null && !state.isSubmittingJob,
+                enabled = state.connectedPrinter != null && doc != null && !state.isSubmittingJob && !state.documentLoading,
                 modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColorsPrimary(),
-            ) {
-                Text(
-                    text = if (state.isSubmittingJob) "正在发送…" else "开始打印",
-                    style = MiuixTheme.textStyles.button,
-                    color = MiuixTheme.colorScheme.onPrimary,
-                )
-            }
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+            )
         }
     }
 }
 
 @Composable
-private fun PrintParametersSection(
+private fun PickerBentoRow(
+    onPickImage: () -> Unit,
+    onPickDocument: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        BentoActionCard(
+            symbol = MiuixIcons.Symbol.Photos,
+            title = "选择图片",
+            summary = "支持多张自动合并 PDF",
+            modifier = Modifier.weight(1f),
+            accent = true,
+            onClick = onPickImage,
+        )
+        BentoActionCard(
+            symbol = MiuixIcons.Symbol.Document,
+            title = "选择文档",
+            summary = "PDF / DOCX / DOC / 表格",
+            modifier = Modifier.weight(1f),
+            onClick = onPickDocument,
+        )
+    }
+}
+
+@Composable
+private fun PrintParametersGroup(
     state: MiPrintUiState,
     model: PrinterModel,
+    backdrop: LayerBackdrop?,
     onQualityChange: (PrintQuality) -> Unit,
     onCopiesChange: (Int) -> Unit,
     onPaperSizeChange: (PaperSize) -> Unit,
@@ -340,25 +449,28 @@ private fun PrintParametersSection(
     val orientationOptions = PageOrientation.entries
     val scaleOptions = PrintScale.entries
     val densityOptions = PrintDensity.entries
+    val qualityList = model.supportedQualities
+    val selectedQualityIndex = qualityList.indexOf(settings.quality).coerceAtLeast(0)
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SmallTitle("打印质量 (print-quality)")
-        Card(modifier = Modifier.fillMaxWidth()) {
-            model.supportedQualities.forEachIndexed { index, quality ->
-                RadioButtonPreference(
-                    title = quality.label,
-                    summary = quality.description,
-                    selected = settings.quality == quality,
-                    onClick = { onQualityChange(quality) },
-                )
-                if (index < model.supportedQualities.lastIndex) {
-                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                }
-            }
+        Box(modifier = Modifier.padding(horizontal = 12.dp)) {
+            GlassTabRow(
+                tabs = qualityList.map { it.label },
+                selectedIndex = selectedQualityIndex,
+                onSelect = { idx -> qualityList.getOrNull(idx)?.let(onQualityChange) },
+                backdrop = backdrop,
+            )
         }
+        Text(
+            text = settings.quality.description,
+            style = MiuixTheme.textStyles.footnote1,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            modifier = Modifier.padding(horizontal = 24.dp),
+        )
 
         SmallTitle("基础参数")
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             SliderPreference(
                 value = settings.copies.toFloat(),
                 onValueChange = { onCopiesChange(it.roundToInt()) },
@@ -367,70 +479,58 @@ private fun PrintParametersSection(
                 valueRange = 1f..20f,
                 steps = 18,
             )
-            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-            OverlayDropdownPreference(
+            GlassDropdownPreference(
                 items = paperOptions.map { it.label },
                 selectedIndex = paperOptions.indexOf(settings.paperSize).coerceAtLeast(0),
                 title = "纸张尺寸",
-                onSelectedIndexChange = { idx ->
-                    paperOptions.getOrNull(idx)?.let(onPaperSizeChange)
-                },
+                backdrop = backdrop,
+                onSelectedIndexChange = { idx -> paperOptions.getOrNull(idx)?.let(onPaperSizeChange) },
             )
-            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-            OverlayDropdownPreference(
+            GlassDropdownPreference(
                 items = colorOptions.map { it.label },
                 selectedIndex = colorOptions.indexOf(settings.colorMode).coerceAtLeast(0),
                 title = "色彩模式",
+                backdrop = backdrop,
                 enabled = colorOptions.size > 1,
-                onSelectedIndexChange = { idx ->
-                    colorOptions.getOrNull(idx)?.let(onColorModeChange)
-                },
+                onSelectedIndexChange = { idx -> colorOptions.getOrNull(idx)?.let(onColorModeChange) },
             )
-            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-            OverlayDropdownPreference(
+            GlassDropdownPreference(
                 items = orientationOptions.map { it.label },
                 selectedIndex = orientationOptions.indexOf(settings.orientation).coerceAtLeast(0),
                 title = "打印方向",
-                onSelectedIndexChange = { idx ->
-                    orientationOptions.getOrNull(idx)?.let(onOrientationChange)
-                },
+                backdrop = backdrop,
+                onSelectedIndexChange = { idx -> orientationOptions.getOrNull(idx)?.let(onOrientationChange) },
             )
-            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-            OverlayDropdownPreference(
+            GlassDropdownPreference(
                 items = scaleOptions.map { it.label },
                 selectedIndex = scaleOptions.indexOf(settings.scale).coerceAtLeast(0),
                 title = "页面缩放",
-                onSelectedIndexChange = { idx ->
-                    scaleOptions.getOrNull(idx)?.let(onScaleChange)
-                },
+                backdrop = backdrop,
+                onSelectedIndexChange = { idx -> scaleOptions.getOrNull(idx)?.let(onScaleChange) },
             )
-            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-            OverlayDropdownPreference(
+            GlassDropdownPreference(
                 items = densityOptions.map { it.label },
                 selectedIndex = densityOptions.indexOf(settings.density).coerceAtLeast(0),
                 title = "输出浓度",
-                onSelectedIndexChange = { idx ->
-                    densityOptions.getOrNull(idx)?.let(onDensityChange)
-                },
+                backdrop = backdrop,
+                onSelectedIndexChange = { idx -> densityOptions.getOrNull(idx)?.let(onDensityChange) },
             )
         }
 
         SmallTitle("排版选项")
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             SwitchPreference(
                 checked = settings.duplex,
                 onCheckedChange = onDuplexChange,
                 title = "双面打印",
-                summary = "长边翻转双面输出（需机型硬件支持）",
+                summary = "长边翻转双面输出（需机型支持）",
             )
-            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
             CheckboxPreference(
                 checked = settings.collate,
                 onCheckedChange = onCollateChange,
                 title = "逐份打印",
                 summary = "多份文档按完整套序输出",
             )
-            HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
             CheckboxPreference(
                 checked = settings.reverseOrder,
                 onCheckedChange = onReverseOrderChange,
@@ -440,10 +540,10 @@ private fun PrintParametersSection(
         }
 
         if (state.connectedPrinter == null) {
-            Card(modifier = Modifier.fillMaxWidth()) {
+            Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                 BasicComponent(
                     title = "当前处于离线预览状态",
-                    summary = "连接打印机后可校验参数并发送任务",
+                    summary = "连接打印机后可校验参数并发送打印任务",
                 )
             }
         }
